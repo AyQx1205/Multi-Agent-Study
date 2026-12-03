@@ -1,0 +1,74 @@
+@import "tailwindcss";
+
+@theme {
+  --color-ink: #0f172a;
+  --color-muted: #64748b;
+  --color-brand: #4f46e5;
+}
+
+:root {
+  color-scheme: light dark;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: #f8fafc;
+  color: #0f172a;
+  font-family: ui-sans-serif, system-ui, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+@media (prefers-color-scheme: dark) {
+  body {
+    background: #0b1120;
+    color: #e2e8f0;
+  }
+}
+
+/*
+ * 不用组件库，这几个类覆盖 90% 的场景。
+ * 注意：Tailwind v4 的 @apply 只能引用内置工具类，不能引用自定义类
+ * （所以 .btn-primary 里没有 `@apply btn`，而是把工具类写全）。
+ */
+@layer components {
+  .card {
+    @apply rounded-2xl border border-slate-200 bg-white p-5 shadow-sm;
+  }
+
+  .btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-indigo-500 disabled:opacity-50;
+  }
+
+  .btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50;
+  }
+
+  .input {
+    @apply w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-sm outline-none focus:border-indigo-500;
+  }
+
+  .label {
+    @apply mb-1 block text-xs font-medium text-slate-500;
+  }
+}
+
+@media (prefers-color-scheme: dark) {
+  .card {
+    @apply border-slate-800 bg-slate-900;
+  }
+
+  .btn-ghost {
+    @apply border-slate-700 text-slate-200 hover:bg-slate-800;
+  }
+
+  .input {
+    @apply border-slate-700 bg-slate-950 text-slate-100;
+  }
+}

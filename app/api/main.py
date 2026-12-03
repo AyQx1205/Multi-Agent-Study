@@ -6,10 +6,13 @@ import os
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.auth import router as auth_router
 from app.api.routes import router
@@ -171,3 +174,25 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(router)
 app.include_router(ws_router)
+
+# ── 前端（web/ 构建产物）──
+# `npm run build` 会把产物写到 app/static/app；这里挂到 /app 并提供 SPA 回退，
+# 这样浏览器刷新 /app/practice/xxx 也不会 404，且与 API 同源、无需 CORS。
+_WEB_DIST = Path(__file__).resolve().parents[1] / "static" / "app"
+if (_WEB_DIST / "index.html").exists():
+    app.mount(
+        "/app/assets",
+        StaticFiles(directory=_WEB_DIST / "assets"),
+        name="web-assets",
+    )
+
+    @app.get("/app", include_in_schema=False)
+    @app.get("/app/{full_path:path}", include_in_schema=False)
+    async def spa(full_path: str = "") -> FileResponse:
+        # 静态文件直接给文件，其余（前端路由）统一回 index.html
+        candidate = (_WEB_DIST / full_path).resolve()
+        if full_path and candidate.is_file() and _WEB_DIST in candidate.parents:
+            return FileResponse(candidate)
+        return FileResponse(_WEB_DIST / "index.html")
+
+    logger.info("web ui mounted at /app (%s)", _WEB_DIST)

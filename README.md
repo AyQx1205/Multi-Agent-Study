@@ -1,4 +1,4 @@
-# multi-agent-lite
+﻿# multi-agent-lite
 
 [![ci](https://github.com/AyQx1205/Multi-Agent-Study/actions/workflows/ci.yml/badge.svg)](https://github.com/AyQx1205/Multi-Agent-Study/actions/workflows/ci.yml)
 
@@ -635,7 +635,44 @@ CI（`.github/workflows/ci.yml`）在每次 push / PR / 手动触发上跑三个
 - 登出切断 WebSocket、交互限流、幂等指纹归一化、LLM 不进锁/不进事务；
 - 内存 LRU 淘汰、过期数据清理、WS 连接上限与心跳、`/metrics` 指标。
 
-## 9. 评测
+## 9. 前端（`/app`）
+
+除单页演示台 `/demo` 外，`web/` 是一套完整的 React 应用，构建产物由 FastAPI 托管在同源 `/app`：
+
+```powershell
+cd web
+npm install          # 首次
+npm run build        # 产物写入 app/static/app，随后 python -m uvicorn 直接可用
+npm run dev          # 开发模式，Vite 代理到 127.0.0.1:8000
+```
+
+**技术栈**：React 19 + TypeScript + Vite + Tailwind 4 + TanStack Query（无组件库，产物 gzip ≈ 108 KB）。
+
+**页面**
+
+| 角色 | 路径 | 作用 |
+|---|---|---|
+| 学生 | `/practice`、`/practice/:id` | 选题、答题（提示阶梯、答案揭示门控、幂等提交） |
+| 学生 | `/chat` | 向 Tutor 提问；被护栏拦下时显示"等待老师确认"，收到复核结果后自动替换 |
+| 学生 | `/progress`、`/map` | 掌握度与薄弱点；知识图谱（按前置依赖连边，颜色表示掌握度） |
+| 教师 | `/teach/reviews` | 复核队列：通过 / 改写后发出 / 打回 |
+| 教师 | `/teach/reports` | 人工拦截率、决策分布、处理时延 |
+| 管理员 | `/admin` | 新建用户与班级 |
+
+**几个实现上的取舍**
+
+- 登录用 `org_slug + email + password`（后端就是这么定义的）；token 存 `sessionStorage`，401 全局回登录
+- 实时通道用一次性 ticket 连 WS，断线指数退避重连；WS 不可用时答疑页退化为轮询
+- 提交用 `Idempotency-Key`：**同一份答案重试复用同一键**（不会重复计分），改了答案才换新键
+- 前端深链（刷新 `/app/practice/xxx`）由 FastAPI 回退到 `index.html`
+
+**冒烟**（不需要 Node、不需要数据库，脚本自己起临时服务）：
+
+```powershell
+python scripts/smoke_web.py     # 22 项契约检查，覆盖登录/答题/答疑/复核/报表/权限
+```
+
+## 10. 评测
 
 离线评测分两块，都不依赖外部服务（LLM 评测默认用 Mock 跑通链路）：
 
@@ -681,7 +718,7 @@ LLM   deepseek-v4.1-flash：36 条全过，自动判定项 0 失败；p50 2.6s /
 
 CI 里跑 `eval_rag.py --fail-under 0.75` 与 `eval_llm.py --mock`，真实模型评测按需手动触发（要 key、有成本）。
 
-## 10. 还没做的生产项
+## 11. 还没做的生产项
 
 - 密码强度策略、密码重置/找回；
 - HttpOnly Cookie / OIDC 接入；

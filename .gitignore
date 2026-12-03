@@ -12,3 +12,8 @@ __pycache__/
 htmlcov/
 # 评测生成的报告（用例集本身要进版本库，报告不用）
 benchmarks/reports/
+# 前端
+web/node_modules/
+.npm-cache/
+# 注意：app/static/app 是构建产物，但要进版本库——
+# 这样 `docker compose up` 不需要 Node 也能直接打开 /app。
