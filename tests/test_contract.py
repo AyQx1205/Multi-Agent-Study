@@ -13,6 +13,7 @@ PUBLISHES: dict[str, set[EventType]] = {
         EventType.TEACHING_RESPONSE,
         EventType.HINT_NEEDED,
         EventType.DIFFICULTY_ADJUSTED,
+        EventType.TOOL_INVOKED,
     },
     "HintAgent": {EventType.HINT_RESPONSE},
     "CurriculumAgent": {
@@ -30,8 +31,8 @@ PUBLISHES: dict[str, set[EventType]] = {
 
 def test_event_type_count_and_uniqueness() -> None:
     values = [event.value for event in EventType]
-    assert len(values) == 16
-    assert len(set(values)) == 16
+    assert len(values) == 19
+    assert len(set(values)) == 19
 
 
 CASCADE = {
@@ -44,7 +45,7 @@ CASCADE = {
     EventType.PACE_ADJUSTMENT,
 }
 
-# 只给 UI 消费、Agent 之间不订阅的「终态事件」
+# 只给 UI / 审计消费、Agent 之间不订阅的「终态事件」
 TERMINAL = {
     EventType.TEACHING_RESPONSE,
     EventType.DIFFICULTY_ADJUSTED,
@@ -52,6 +53,9 @@ TERMINAL = {
     EventType.NEXT_TOPIC,
     EventType.REVIEW_SCHEDULED,
     EventType.ENCOURAGEMENT,
+    EventType.TOOL_INVOKED,
+    EventType.REVIEW_REQUESTED,
+    EventType.REVIEW_DECIDED,
 }
 
 

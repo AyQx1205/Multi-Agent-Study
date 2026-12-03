@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
+import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from typing import Any
@@ -14,14 +16,25 @@ from app.api.routes import router
 from app.api.ws import ws_router
 from app.config import Settings, get_settings
 from app.content import build_junior_math_graph, build_junior_math_questions
+from app.jobs import JobRunner
 from app.llm.client import MockLLM, OpenAICompatibleLLM
 from app.maintenance import maintenance_loop
+from app.orchestration.checkpoint import open_checkpointer
 from app.orchestrator import AgentOrchestrator
+from app.rag import build_index as build_rag_index
 from app.rate_limit import SlidingWindowLimiter
 from app.store import SqliteStore
 from app.store_base import SqliteStoreAdapter
 from app.store_postgres import PostgresStore
 from app.ws_manager import manager
+
+_logger = logging.getLogger(__name__)
+
+# psycopg 的异步连接不支持 Windows 的 ProactorEventLoop；只有显式要求用
+# Postgres checkpointer 时才切换循环策略（必须在 uvicorn 建循环之前执行）。
+if sys.platform == "win32" and os.getenv("LANGGRAPH_CHECKPOINTER", "").lower() == "postgres":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    _logger.info("win32: 已切换 SelectorEventLoop 以支持 Postgres checkpointer")
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger(__name__)
@@ -91,28 +104,55 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     llm = build_llm(settings)
     app.state.llm_mode = "mock" if isinstance(llm, MockLLM) else settings.llm_model
     app.state.rate_limiter = SlidingWindowLimiter()
+    rag_index = build_rag_index(seed_questions, graph)
+    checkpointer, close_checkpointer, checkpointer_mode = await open_checkpointer(settings)
+    app.state.checkpointer_mode = checkpointer_mode
     app.state.orchestrator = AgentOrchestrator(
         llm=llm,
         settings=settings,
         store=store,
         graph=graph,
+        rag_index=rag_index,
+        checkpointer=checkpointer,
     )
     watcher = asyncio.create_task(app.state.orchestrator.engagement.start_idle_watcher())
     maintenance = asyncio.create_task(
         maintenance_loop(store, settings, manager)
     )
+    # 后台任务 worker：任务由业务事务写入 outbox，这里负责抢占与重试
+    job_runner = JobRunner(
+        store,
+        app.state.orchestrator.job_handlers(),
+        batch_size=settings.job_batch_size,
+        retry_backoff_seconds=settings.job_retry_backoff_seconds,
+        stale_after_seconds=settings.job_stale_after_seconds,
+    )
+    app.state.job_runner = job_runner
+    worker: asyncio.Task[None] | None = None
+    if settings.jobs_enabled:
+        worker = asyncio.create_task(
+            job_runner.run_forever(settings.job_worker_interval_seconds)
+        )
     logger.info("orchestrator ready (llm=%s)", "mock" if isinstance(llm, MockLLM) else settings.llm_model)
     try:
         yield
     finally:
         watcher.cancel()
         maintenance.cancel()
+        if worker is not None:
+            worker.cancel()
         with suppress(asyncio.CancelledError):
             await watcher
         with suppress(asyncio.CancelledError):
             await maintenance
+        if worker is not None:
+            with suppress(asyncio.CancelledError):
+                await worker
         if hasattr(llm, "aclose"):
             await llm.aclose()
+        if close_checkpointer is not None:
+            with suppress(Exception):
+                await close_checkpointer()
         await store.close()
         logger.info("orchestrator stopped")
 

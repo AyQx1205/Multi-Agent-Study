@@ -13,14 +13,23 @@ from app.agents import AssessmentAgent, CurriculumAgent, EngagementAgent, HintAg
 from app.config import Settings, get_settings
 from app.core.cache import BoundedCache, LockCache
 from app.core.content import Attempt, Question
-from app.core.errors import QuestionNotFoundError
+from app.core.errors import (
+    QuestionNotFoundError,
+    ReviewAlreadyDecidedError,
+    ReviewNotFoundError,
+)
 from app.core.events import Event, EventBus, EventType
 from app.core.grading import grade_answer, normalize_answer
-from app.core.knowledge_graph import KnowledgeGraph
+from app.core.jobs import KIND_DUE_REVIEW, KIND_LLM_ENRICHMENT, JobRecord
+from app.core.knowledge_graph import KnowledgeGraph, build_sample_math_graph
 from app.core.learner_model import LearnerModel
+from app.core.reviews import PENDING, ReviewTask
 from app.core.spaced_repetition import ReviewItem
+from app.core.timeutil import utcnow
 from app.llm.client import LLMClient
+from app.llm.tools import ToolRuntime
 from app.metrics import metrics
+from app.orchestration.qa_workflow import REJECT_TEMPLATE, QAWorkflow
 from app.store_base import Store
 
 logger = logging.getLogger(__name__)
@@ -53,11 +62,15 @@ class AgentOrchestrator:
         settings: Settings | None = None,
         store: Store | None = None,
         graph: KnowledgeGraph | None = None,
+        rag_index: Any = None,
+        checkpointer: Any = None,
     ) -> None:
         """graph 不传时使用 20 节点样例图（主要给单元测试）；
         正式应用在 lifespan 里传入 `build_junior_math_graph()`。"""
         self.settings = settings or get_settings()
         self.store = store
+        # RAG 检索器（Bm25Index）；不传就表示不启用
+        self.rag = rag_index if self.settings.rag_enabled else None
         # 有界：长期运行不会因为「每个学生一份模型 / 一把锁」而无限涨内存。
         # 冷数据被淘汰后从 store 重新加载即可（数据库才是真相源）。
         self._locks: dict[str, asyncio.Lock] = LockCache(
@@ -68,6 +81,17 @@ class AgentOrchestrator:
             self.settings.learner_cache_size, name="learner_models"
         )
         state_size = self.settings.agent_state_cache_size
+        # 图谱只建一次：Curriculum 用它排路径，工具用它回答「前置是什么」
+        self.knowledge_graph = graph or build_sample_math_graph()
+        self.tools = (
+            ToolRuntime(
+                graph=self.knowledge_graph,
+                store=store,
+                learner_models=self.learner_models,
+            )
+            if self.settings.llm_tools_enabled
+            else None
+        )
         # 提交事务期间，该学习者的事件先留在内存，由事务统一落库。
         self._submission_cid: dict[str, str] = {}
         # 提交期间产生的非本次事件（如 idle watcher），提交后补写。
@@ -91,13 +115,14 @@ class AgentOrchestrator:
             llm_timeout=self.settings.llm_timeout_seconds,
             llm_for_answers=self.settings.tutor_llm_for_answers,
             cache_size=state_size,
+            tools=self.tools,
         )
         self.curriculum = CurriculumAgent(
             "CurriculumAgent",
             self.event_bus,
             self.learner_models,
             clock=clock,
-            graph=graph,
+            graph=self.knowledge_graph,
             mastery_threshold=self.settings.mastery_threshold,
             cache_size=state_size,
         )
@@ -111,6 +136,12 @@ class AgentOrchestrator:
             clock=clock,
             session_gap_seconds=self.settings.engagement_session_gap_minutes * 60,
             cache_size=state_size,
+        )
+        # 答疑链路的多阶段工作流（LangGraph）：draft → guard → [human_review] → deliver
+        self.qa: QAWorkflow | None = (
+            QAWorkflow(self.tutor, checkpointer=checkpointer)
+            if self.settings.langgraph_enabled
+            else None
         )
 
     # ── 持久化：加载 / 保存 / 事件落库 ──
@@ -171,6 +202,74 @@ class AgentOrchestrator:
             logger.info("loaded learner %s from %s", learner_id, self.store.name)
         reviews = await self.store.load_reviews(learner_id)
         self.curriculum.import_reviews(learner_id, reviews)
+        await self._restore_agent_state(learner_id)
+
+    def _state_agents(self) -> dict[str, Any]:
+        return {
+            "TutorAgent": self.tutor,
+            "HintAgent": self.hint,
+            "EngagementAgent": self.engagement,
+        }
+
+    def _snapshot_agent_states(self, learner_id: str) -> dict[str, dict]:
+        """当前各 Agent 对该学习者的内部状态（随提交事务一起落库）。"""
+        states: dict[str, dict] = {}
+        for name, agent in self._state_agents().items():
+            payload = agent.export_state(learner_id)
+            if payload:
+                states[name] = payload
+        return states
+
+    async def _restore_agent_state(self, learner_id: str) -> None:
+        """恢复 Agent 状态：优先用快照，快照缺失时从事件重放。
+
+        重启进程后如果只靠内存，`Tutor._attempts` 和 `Hint._hint_history` 会归零，
+        「连错两次才给提示」就会重新计数——这正是快照 + 事件溯源要解决的问题。
+        """
+        if self.store is None:
+            return
+        states = await self.store.load_agent_states(learner_id)
+        if states:
+            for name, agent in self._state_agents().items():
+                payload = states.get(name)
+                if payload:
+                    agent.import_state(learner_id, payload)
+            logger.info("restored agent state for %s (%s)", learner_id, ",".join(states))
+            return
+        await self._rebuild_agent_state_from_events(learner_id)
+
+    async def _rebuild_agent_state_from_events(self, learner_id: str) -> None:
+        if self.store is None:
+            return
+        events = await self.store.get_events(learner_id, limit=200)
+        if not events:
+            return
+        attempts: dict[str, int] = {}
+        hints: dict[str, int] = {}
+        for event in events:
+            data = event.data or {}
+            knowledge_id = data.get("knowledge_id")
+            if not knowledge_id:
+                continue
+            if event.type is EventType.ASSESSMENT_COMPLETE and data.get("is_correct") is not None:
+                if data.get("is_correct"):
+                    attempts.pop(knowledge_id, None)
+                    hints.pop(knowledge_id, None)
+                else:
+                    attempts[knowledge_id] = attempts.get(knowledge_id, 0) + 1
+            elif event.type is EventType.HINT_RESPONSE:
+                hints[knowledge_id] = hints.get(knowledge_id, 0) + 1
+        if attempts:
+            self.tutor.import_state(learner_id, {"attempts": attempts})
+        if hints:
+            self.hint.import_state(learner_id, {"hints": hints})
+        if attempts or hints:
+            logger.info(
+                "rebuilt agent state from events for %s (attempts=%s hints=%s)",
+                learner_id,
+                len(attempts),
+                len(hints),
+            )
 
     async def ensure_learner(self, learner_id: str) -> None:
         """API 查询进度前从数据库刷新，避免多 worker 下读到旧缓存。"""
@@ -195,6 +294,7 @@ class AgentOrchestrator:
             self.learner_models[learner_id] = model
         reviews = await self.store.load_reviews(learner_id)
         self.curriculum.import_reviews(learner_id, reviews)
+        await self._restore_agent_state(learner_id)
 
     async def _flush_deferred_events(self) -> None:
         if self.store is None or not self._deferred_events:
@@ -297,6 +397,9 @@ class AgentOrchestrator:
         try:
             try:
                 async with self._lock(learner_id):
+                    # 先加载学习者状态（含 Agent 快照/事件重放），否则重启后
+                    # Tutor/Hint 的计数会从零开始，「连错两次才提示」就不准了。
+                    await self._ensure_loaded(learner_id)
                     # 在锁内统计：锁外读会让并发提交都认为「这是第一次作答」，
                     # 重复作答就会重复计入掌握度。
                     prior_attempts = await self.store.count_question_attempts(
@@ -313,6 +416,10 @@ class AgentOrchestrator:
                             idempotency_key,
                             fingerprint,
                             build,
+                            # 事务性 outbox：任务和 attempt/事件一起提交
+                            jobs=self._submission_jobs(learner_id, question.knowledge_id, cid),
+                            # Agent 状态快照也在同一个事务里落库
+                            snapshot=lambda: self._snapshot_agent_states(learner_id),
                         )
                     finally:
                         self._submission_cid.pop(learner_id, None)
@@ -334,15 +441,6 @@ class AgentOrchestrator:
             except Exception:
                 self._invalidate_learner(learner_id)
 
-        if self.settings.tutor_llm_for_answers and not replayed:
-            # LLM 讲解放到事务提交之后、锁之外：进事务会把数据库锁的持有时间
-            # 从毫秒拉到秒级，直接把并发写能力打没。
-            enriched = await self._enrich_teaching_response(
-                learner_id, question.knowledge_id, cid
-            )
-            if enriched is not None:
-                events = [*events, enriched]
-
         reveal_answer = attempt.is_correct or attempts_for_question >= reveal_after
         metrics.inc("submissions_total", result="replayed" if replayed else "issued")
         metrics.inc("submission_mastery_counted_total", counted=str(counts_toward_mastery))
@@ -358,30 +456,92 @@ class AgentOrchestrator:
             revealed_explanation=question.explanation if reveal_answer else "",
         )
 
-    async def _enrich_teaching_response(
+    def _submission_jobs(
         self, learner_id: str, knowledge_id: str, correlation_id: str
-    ) -> Event | None:
-        """答题事务提交后，在锁外补一条 LLM 讲解（仅当 TUTOR_LLM_FOR_ANSWERS=true）。
+    ) -> list[JobRecord]:
+        """构造要随提交事务一起落库的后台任务（事务性 outbox）。"""
+        if not self.settings.jobs_enabled or not self.settings.tutor_llm_for_answers:
+            return []
+        return [
+            JobRecord.new(
+                KIND_LLM_ENRICHMENT,
+                {
+                    "learner_id": learner_id,
+                    "knowledge_id": knowledge_id,
+                    "correlation_id": correlation_id,
+                },
+                max_attempts=self.settings.job_max_attempts,
+                # 同一次提交只补一条讲解
+                dedupe_key=f"enrich:{correlation_id}",
+            )
+        ]
 
-        失败要吞掉：讲解是锦上添花，不能因为模型超时把已经成功的提交变成 500。
+    def job_handlers(self) -> dict[str, Any]:
+        """交给 JobRunner 的 handler 表。"""
+        return {
+            KIND_LLM_ENRICHMENT: self.run_llm_enrichment,
+            KIND_DUE_REVIEW: self.notify_due_reviews,
+        }
+
+    async def run_llm_enrichment(self, payload: dict[str, Any]) -> None:
+        """后台任务：事务提交之后补一条 LLM 讲解。
+
+        异常必须抛出去，worker 才会重试/进死信；不能像以前那样悄悄吞掉。
         """
+        learner_id = payload["learner_id"]
+        knowledge_id = payload["knowledge_id"]
+        correlation_id = payload.get("correlation_id") or ""
+
+        async with self._lock(learner_id):
+            await self._ensure_loaded(learner_id)
         model = self.learner_models.get(learner_id)
         if model is None:
-            return None
+            # 学习者根本没有状态（例如被清理过），没有可讲解的内容，视为成功。
+            return
+
         state = model.peek_state(knowledge_id)
         mastery = state.mastery if state is not None else model.bkt.p_init
         level = state.level.value if state is not None else "not_started"
-        try:
-            return await self.tutor.enrich_answer(
+        await self.tutor.enrich_answer(
+            learner_id=learner_id,
+            knowledge_id=knowledge_id,
+            level=level,
+            mastery=mastery,
+            correlation_id=correlation_id,
+        )
+
+    async def notify_due_reviews(self, payload: dict[str, Any]) -> None:
+        """后台任务：推送「到期复习」提醒（由维护循环按到期项入队）。"""
+        learner_id = payload["learner_id"]
+        async with self._lock(learner_id):
+            await self._ensure_loaded(learner_id)
+        if self.learner_models.get(learner_id) is None:
+            return
+
+        items = list(self.curriculum.export_reviews(learner_id).values())
+        due = self.curriculum.sr.get_due_items(items)
+        if not due:
+            return
+
+        cid = f"c-{uuid.uuid4().hex[:8]}"
+        await self._publish_and_collect(
+            Event(
+                type=EventType.REVIEW_SCHEDULED,
+                source="worker",
                 learner_id=learner_id,
-                knowledge_id=knowledge_id,
-                level=level,
-                mastery=mastery,
-                correlation_id=correlation_id,
+                data={
+                    "trigger": "scheduled",
+                    "due_now": [
+                        {
+                            "knowledge_id": item.knowledge_id,
+                            "overdue_days": round(item.overdue_days(), 1),
+                        }
+                        for item in due[:5]
+                    ],
+                },
+                correlation_id=cid,
             )
-        except Exception:
-            logger.exception("post-submit teaching enrichment failed")
-            return None
+        )
 
     async def get_questions(
         self,
@@ -403,41 +563,346 @@ class AgentOrchestrator:
             return []
         return await self.store.list_attempts(learner_id, limit)
 
-    async def ask_question(self,learner_id: str,knowledge_id: str,question: str) -> list[Event]:
-        # 只在加载模型时持锁。Tutor 处理提问会调 LLM（8~20 秒），
-        # 持锁调用会把同一学生的 /submit 一起堵住。
+    async def _load_history(self, learner_id: str) -> list[dict]:
+        if self.store is None:
+            return []
+        limit = self.settings.conversation_context_messages
+        if limit <= 0:
+            return []
+        try:
+            return await self.store.list_conversations(learner_id, limit=limit)
+        except Exception:
+            logger.exception("load conversation history failed")
+            return []
+
+    def retrieve(self, query: str) -> list[dict]:
+        """检索题库/知识点作为参考；语料里不含答案与解析。"""
+        if self.rag is None or not (query or "").strip():
+            return []
+        try:
+            hits = self.rag.search(
+                query,
+                k=self.settings.rag_top_k,
+                min_score=self.settings.rag_min_score,
+            )
+        except Exception:
+            logger.exception("rag search failed")
+            return []
+        metrics.inc("rag_queries_total", result="hit" if hits else "empty")
+        return [hit.as_citation() for hit in hits]
+
+    async def _persist_turns(
+        self,
+        learner_id: str,
+        user_text: str,
+        events: list[Event],
+        cid: str,
+        asked_at: datetime | None = None,
+    ) -> None:
+        """把这一轮问答写进对话表；失败只记日志，不影响已经返回的回答。"""
+        if self.store is None:
+            return
+        try:
+            # 学生这一问的时间必须早于老师的回答，否则同轮顺序会被 uuid 打乱
+            created_at = asked_at or (events[0].timestamp if events else None)
+            await self.store.append_conversation(
+                learner_id, "student", user_text, cid, created_at
+            )
+            reply_event = next(
+                (
+                    e
+                    for e in reversed(events)
+                    if e.type is EventType.TEACHING_RESPONSE and e.data.get("response")
+                ),
+                None,
+            )
+            if reply_event is not None:
+                # 用回复事件的时间戳，保证同一轮里「学生 → 老师」顺序稳定
+                await self.store.append_conversation(
+                    learner_id,
+                    "tutor",
+                    str(reply_event.data.get("response")),
+                    cid,
+                    reply_event.timestamp,
+                )
+        except Exception:
+            logger.exception("persist conversation turns failed")
+
+    # ── 多阶段工作流（LangGraph）+ 人在环 ──
+    @staticmethod
+    def _citations(retrieved: list[dict]) -> list[dict]:
+        return [
+            {
+                "id": item.get("id"),
+                "kind": item.get("kind"),
+                "knowledge_id": item.get("knowledge_id"),
+                "title": item.get("title"),
+                "score": item.get("score"),
+                "text": str(item.get("text", ""))[:80],
+            }
+            for item in (retrieved or [])[:3]
+        ]
+
+    async def _qa_answer(
+        self,
+        *,
+        learner_id: str,
+        knowledge_id: str,
+        question: str,
+        history: list[dict],
+        retrieved: list[dict],
+        cid: str,
+    ) -> list[Event]:
+        """用 LangGraph 跑一次答疑；可疑回答会挂起等人复核。"""
+        assert self.qa is not None
+        collected: list[Event] = []
+
+        async def collect(inner: Event) -> None:
+            collected.append(inner)
+
+        self.event_bus.subscribe_all(collect)
+        try:
+            thread_id = f"{learner_id}:{cid}"
+            allow_review = bool(self.settings.human_review_enabled and self.store is not None)
+            state, interrupts = await self.qa.run(
+                {
+                    "learner_id": learner_id,
+                    "knowledge_id": knowledge_id,
+                    "question": question,
+                    "history": history,
+                    "retrieved": retrieved,
+                    "correlation_id": cid,
+                    "allow_review": allow_review,
+                },
+                thread_id,
+            )
+            citations = self._citations(retrieved)
+
+            if interrupts:
+                reason = str(state.get("guard_reason", ""))
+                task = ReviewTask.new(
+                    run_id=thread_id,
+                    learner_id=learner_id,
+                    payload={
+                        "question": question,
+                        "knowledge_id": knowledge_id,
+                        "correlation_id": cid,
+                        "draft": state.get("draft", ""),
+                        "reason": reason,
+                        "citations": citations,
+                    },
+                )
+                assert self.store is not None
+                await self.store.create_review_task(task)
+                metrics.inc("reviews_requested_total")
+                await self._publish_and_collect(
+                    Event(
+                        type=EventType.REVIEW_REQUESTED,
+                        source="workflow",
+                        learner_id=learner_id,
+                        data={
+                            "review_id": task.id,
+                            "reason": reason,
+                            "knowledge_id": knowledge_id,
+                        },
+                        correlation_id=cid,
+                    )
+                )
+                await self._publish_and_collect(
+                    Event(
+                        type=EventType.TEACHING_RESPONSE,
+                        source=self.tutor.name,
+                        learner_id=learner_id,
+                        data={
+                            "knowledge_id": knowledge_id,
+                            # 不把可疑草稿发给学生，只给占位
+                            "response": "这个回答我先请老师确认一下，马上回来。",
+                            "teaching_style": "pending_review",
+                            "pending_review": True,
+                            "review_id": task.id,
+                            "citations": citations,
+                        },
+                        correlation_id=cid,
+                    )
+                )
+            else:
+                await self._publish_and_collect(
+                    Event(
+                        type=EventType.TEACHING_RESPONSE,
+                        source=self.tutor.name,
+                        learner_id=learner_id,
+                        data={
+                            "knowledge_id": knowledge_id,
+                            "response": state.get("final_text", ""),
+                            "teaching_style": "socratic",
+                            "reviewed": bool(state.get("reviewed")),
+                            "citations": citations,
+                        },
+                        correlation_id=cid,
+                    )
+                )
+        finally:
+            self.event_bus.unsubscribe_all(collect)
+        return collected
+
+    async def _answer(
+        self, learner_id: str, knowledge_id: str, question: str, *, channel: str
+    ) -> list[Event]:
+        asked_at = utcnow()
         async with self._lock(learner_id):
             await self._ensure_loaded(learner_id)
+        history = await self._load_history(learner_id)
+        retrieved = self.retrieve(question)
         cid = f"c-{uuid.uuid4().hex[:8]}"
-        return await self._publish_and_collect(
-            Event(
-                type=EventType.STUDENT_QUESTION,
-                source="api",
+
+        if self.qa is not None:
+            events = await self._qa_answer(
                 learner_id=learner_id,
-                data={
-                    "knowledge_id": knowledge_id,
-                    "question": question
-                },
-                correlation_id=cid
+                knowledge_id=knowledge_id,
+                question=question,
+                history=history,
+                retrieved=retrieved,
+                cid=cid,
             )
-        )
+        else:
+            event_type = (
+                EventType.STUDENT_QUESTION if channel == "question" else EventType.STUDENT_MESSAGE
+            )
+            payload_key = "question" if channel == "question" else "message"
+            events = await self._publish_and_collect(
+                Event(
+                    type=event_type,
+                    source="api",
+                    learner_id=learner_id,
+                    data={
+                        payload_key: question,
+                        "knowledge_id": knowledge_id,
+                        "history": history,
+                        "retrieved": retrieved,
+                    },
+                    correlation_id=cid,
+                )
+            )
+        await self._persist_turns(learner_id, question, events, cid, asked_at)
+        return events
+
+    async def ask_question(self,learner_id: str,knowledge_id: str,question: str) -> list[Event]:
+        return await self._answer(learner_id, knowledge_id, question, channel="question")
 
     async def send_message(self,learner_id: str,message: str,knowledge_id: str = "general") -> list[Event]:
-        async with self._lock(learner_id):
-            await self._ensure_loaded(learner_id)
-        cid = f"c-{uuid.uuid4().hex[:8]}"
-        return await self._publish_and_collect(
+        return await self._answer(learner_id, knowledge_id, message, channel="message")
+
+    async def list_reviews(
+        self, status: str | None = PENDING, limit: int = 50, learner_ids: list[str] | None = None
+    ) -> list[ReviewTask]:
+        if self.store is None:
+            return []
+        return await self.store.list_review_tasks(status, limit, learner_ids)
+
+    async def get_review(self, task_id: str) -> ReviewTask | None:
+        if self.store is None:
+            return None
+        return await self.store.get_review_task(task_id)
+
+    async def decide_review(
+        self,
+        task_id: str,
+        *,
+        decision: str,
+        content: str | None = None,
+        reviewer_id: str | None = None,
+    ) -> dict[str, Any]:
+        """老师做出决定：从图断点恢复（或按落库草稿兜底），并推给前端。
+
+        `decision`: approve | edit | reject
+        """
+        if self.store is None:
+            raise ReviewNotFoundError(task_id)
+        task = await self.store.get_review_task(task_id)
+        if task is None:
+            raise ReviewNotFoundError(task_id)
+        if not task.is_pending:
+            raise ReviewAlreadyDecidedError(task_id)
+
+        verdict = decision if decision in {"approve", "edit", "reject"} else "reject"
+        payload = task.payload or {}
+        final_text: str | None = None
+
+        if self.qa is not None and self.qa.has_checkpoint(task.run_id):
+            try:
+                resumed = await self.qa.resume(
+                    task.run_id, {"decision": verdict, "content": content}
+                )
+                final_text = resumed.get("final_text")
+            except Exception:
+                logger.exception("resume from checkpoint failed; fall back to payload")
+
+        if final_text is None:
+            # 进程重启 / 换实例：图状态没了，用落库草稿应用决策
+            draft = str(payload.get("draft", ""))
+            if verdict == "reject":
+                final_text = content or REJECT_TEMPLATE
+            else:
+                final_text = content or draft
+
+        status = {"approve": "approved", "edit": "edited", "reject": "rejected"}[verdict]
+        ok = await self.store.decide_review_task(
+            task_id,
+            status=status,
+            decision=verdict,
+            final_content=final_text,
+            decided_by=reviewer_id,
+        )
+        if not ok:
+            raise ReviewAlreadyDecidedError(task_id)
+
+        metrics.inc("reviews_decided_total", decision=verdict)
+        cid = str(payload.get("correlation_id") or f"c-{uuid.uuid4().hex[:8]}")
+
+        await self._publish_and_collect(
             Event(
-                type=EventType.STUDENT_MESSAGE,
-                source="api",
-                learner_id=learner_id,
+                type=EventType.REVIEW_DECIDED,
+                source="reviewer",
+                learner_id=task.learner_id,
                 data={
-                    "message": message,
-                    "knowledge_id": knowledge_id
+                    "review_id": task_id,
+                    "decision": verdict,
+                    "decided_by": reviewer_id,
                 },
-                correlation_id=cid
+                correlation_id=cid,
             )
         )
+        await self._publish_and_collect(
+            Event(
+                type=EventType.TEACHING_RESPONSE,
+                source=self.tutor.name,
+                learner_id=task.learner_id,
+                data={
+                    "knowledge_id": payload.get("knowledge_id", "general"),
+                    "response": final_text,
+                    "teaching_style": "socratic",
+                    "reviewed": True,
+                    "delivered_after_review": True,
+                    "review_id": task_id,
+                    "citations": payload.get("citations") or [],
+                },
+                correlation_id=cid,
+            )
+        )
+        if self.store is not None:
+            try:
+                await self.store.append_conversation(
+                    task.learner_id, "tutor", final_text, cid
+                )
+            except Exception:
+                logger.exception("persist reviewed answer failed")
+
+        return {
+            "review_id": task_id,
+            "status": status,
+            "decision": verdict,
+            "final_content": final_text,
+        }
 
     def get_learner_progress(self,learner_id: str) -> dict[str,Any]:
         model = self.learner_models.get(learner_id)

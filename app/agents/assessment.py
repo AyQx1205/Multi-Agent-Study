@@ -123,6 +123,10 @@ class AssessmentAgent(BaseAgent):
                 "level": level,
                 "context": "student_question",
                 "overall_progress": model.get_overall_progress(),
+                # 透传对话历史：Tutor 只订阅 assessment.complete，收不到原始事件
+                "history": event.data.get("history") or [],
+                # 透传 RAG 检索结果，Tutor 用它组织回答并回填引用
+                "retrieved": event.data.get("retrieved") or [],
             },
             correlation_id=event.correlation_id,
         )

@@ -259,7 +259,8 @@ Invoke-RestMethod -Method Post `
 - **只有一条提交入口**：客户端不能传 `is_correct`，也没有「直接声称答对」的旁路；`scripts/demo.py` 和测试都走这条真实链路；
 - **原子提交**：`attempts`、`knowledge_states`、`review_items` 和本次事件在同一事务内写入。任一 Agent 处理或数据库写入失败，整笔提交回滚，不会出现“有答题记录但没有掌握度”的半更新；
 - **多实例一致性**：PostgreSQL 用 `pg_advisory_xact_lock(learner_id)` 串行化同一学生的提交，不同学生可并行；SQLite 开发模式用 `BEGIN IMMEDIATE` + 适配器锁串行化，适合单实例开发/测试；
-- 事件随事务落库到 `events` 表，可直接作为审计/回放日志；目前没有独立 Outbox Worker，外部消息投递不在本轮范围；
+- 事件随事务落库到 `events` 表，可直接作为审计/回放日志；
+- 需要「提交后异步做点什么」时，用**事务性 outbox**：任务写进 `jobs` 表与 attempt 同事务提交，由后台 worker 抢占执行（见 §7「后台任务」）；
 - 客户端重试时应复用原 key，不要每次重试生成新 key。
 
 > 时间口径：所有时间戳一律是 aware UTC（`app/core/timeutil.py`）。早期不带偏移量的历史数据按 UTC 解释，SQLite 与 PostgreSQL 返回同一格式的 `isoformat()`。
@@ -352,6 +353,9 @@ python scripts\ws_client.py `
 | GET | `/progress/{learner_id}` | 学习进度 |
 | GET | `/events/{learner_id}` | 事件记录 |
 | GET | `/attempts/{learner_id}` | 答题记录 |
+| GET | `/conversations/{learner_id}` | 多轮对话记录 |
+| GET | `/reviews` | 待复核回答（老师/管理员） |
+| POST | `/reviews/{id}/decide` | 复核决策：approve / edit / reject |
 | GET | `/knowledge-graph` | 知识图谱 |
 | WS | `/ws/{learner_id}?ticket=...` | 实时答题/事件（一次性 ticket） |
 
@@ -392,6 +396,9 @@ migrations/versions/0001_baseline.py
 migrations/versions/0002_auth_tenancy_idempotency.py
 migrations/versions/0003_security_hardening.py
 migrations/versions/0004_learners_created_at_default.py
+migrations/versions/0005_jobs_outbox.py
+migrations/versions/0007_review_tasks.py
+migrations/versions/0004_learners_created_at_default.py
 ```
 
 常用命令：
@@ -419,7 +426,7 @@ alembic upgrade head
 > 显式带上 `created_at`，迁移补默认值——两条路径的 schema 现在逐列一致（可用
 > `information_schema.columns` 对比验证）。
 
-## 7. 运维与可观测性
+## 7. 运维、可观测性与状态
 
 ### 指标
 
@@ -434,7 +441,134 @@ alembic upgrade head
 | `llm_calls_total{result,model}` | LLM 调用成功 / 失败 |
 | `cache_evictions_total{cache}` | 内存缓存淘汰次数 |
 | `ws_connections` / `ws_learners` | 在线连接数 / 在线学习者数 |
+| `jobs{status}` | 后台任务队列深度（pending / running / done / dead） |
+| `jobs_processed_total{kind,result}` | 任务处理结果（done / retry / dead） |
 | `purged_rows_total{kind}` | 维护任务清理的行数 |
+
+### 后台任务（事务性 outbox + worker）
+
+提交答题时如果需要"事务之后再干点什么"（例如补一条 LLM 讲解），任务会和 attempt 一起写进 `jobs` 表——**同一个事务**，所以不会出现"提交成功但任务丢了"。
+
+- **抢占**：PostgreSQL 用 `FOR UPDATE SKIP LOCKED`，SQLite 用 `BEGIN IMMEDIATE`；多个 worker 不会重复执行同一条
+- **重试**：失败按 `JOB_RETRY_BACKOFF_SECONDS × 2^(n-1)` 退避；`attempts` 超过 `JOB_MAX_ATTEMPTS` 进 `dead`（死信）
+- **崩溃自愈**：worker 挂掉后 `running` 任务在 `JOB_STALE_AFTER_SECONDS` 后被重新抢占；重试已耗尽的直接进死信
+- **去重**：`dedupe_key` 唯一索引 —— 同一天同一学习者的复习提醒不会重复入队
+- **任务类型**：`llm_enrichment`（提交后补 LLM 讲解，`TUTOR_LLM_FOR_ANSWERS=true` 时启用）、`due_review_notification`（到期复习提醒，由维护循环扫描入队）
+
+```dotenv
+JOBS_ENABLED=true
+JOB_WORKER_INTERVAL_SECONDS=2
+JOB_BATCH_SIZE=10
+JOB_MAX_ATTEMPTS=3
+JOB_RETRY_BACKOFF_SECONDS=5
+JOB_STALE_AFTER_SECONDS=600
+DUE_REVIEW_BATCH=50
+```
+
+### 多阶段工作流（LangGraph）与人在环
+
+答疑链路是一张显式的 LangGraph 状态图：
+
+```text
+START → draft → guard ─┬─ 通过 ─────────────────────────────→ deliver → END
+                       └─ 疑似泄题/多问/超长 → human_review(interrupt) → deliver
+```
+
+- `draft`：生成一版草稿回答（**不做出口过滤**，过滤交给下一步）
+- `guard`：`guard_response` 检查长度、泄题关键词、是否多问
+- `human_review`：调用 `interrupt()` 让整张图**挂起**，状态由 checkpointer 保存
+- `deliver`：通过则原样发出；被人工处理后按 `approve/edit/reject` 决定最终内容
+
+**人在环（HITL）**：
+
+| 角色 | 操作 |
+|---|---|
+| 学生 | 提问后先收到「这个回答我先请老师确认一下」，不会拿到可疑草稿 |
+| 老师/管理员 | `GET /reviews?status=pending` 看待审队列；`POST /reviews/{id}/decide` 决策 |
+
+```json
+{"decision": "approve"}                              // 通过，原样发出
+{"decision": "edit", "content": "你先自己算一遍？"}   // 改写后发出
+{"decision": "reject"}                               // 打回，给安全模板
+```
+
+- 老师只能看到**自己班学生**的复核任务，管理员限本组织；学生访问返回 403
+- 决策结果通过 `review.decided` + `teaching_response{delivered_after_review}` 推给学生
+- **重启兜底**：图状态在进程内（`InMemorySaver`），但任务本身落在 `review_tasks`；进程重启后按落库草稿应用决策，不会丢单
+- 重复决策返回 `409`
+
+```dotenv
+LANGGRAPH_ENABLED=true     # 关闭则退回事件总线编排
+HUMAN_REVIEW_ENABLED=true  # 关闭则可疑回答直接走安全模板，不进人工队列
+# checkpointer：memory（进程内，默认）| postgres（跨重启/多实例可恢复）
+LANGGRAPH_CHECKPOINTER=memory
+# 留空则复用 DATABASE_URL
+LANGGRAPH_CHECKPOINTER_DSN=
+```
+
+**checkpointer 选型**：
+
+| 模式 | 适用 | 说明 |
+|---|---|---|
+| `memory`（默认） | 单实例 / 本地演示 | 进程重启后图状态丢失，但 `review_tasks` 里的草稿仍能兜底完成复核 |
+| `postgres` | 多实例 / 生产 | checkpoint 落库，重启或换实例都能从断点恢复；需要 `langgraph-checkpoint-postgres` + `psycopg` |
+
+> Windows 本地跑 `postgres` 模式时，`app/api/main.py` 会自动切到 `SelectorEventLoop`
+> （psycopg 的异步连接不支持 Windows 默认的 ProactorEventLoop），否则自动降级为内存。
+> 装依赖要用 `pip install --no-cache-dir`：沙箱/受限环境下 pip 缓存目录不可写会导致安装挂起。
+
+### 检索增强（RAG）
+
+学生提问时（`/question`、`/message`），系统会先检索题库/知识点作为参考，再拼进 Tutor 的 prompt：
+
+- **语料**：180 道题的**题干** + 60 个知识点名/标签
+- **刻意排除答案与解析**：RAG 最常见的翻车就是把标准答案检索出来喂给模型，再被模型原样吐给学生；`build_corpus` 只用 `stem`/`name`/`tags`，并有测试锁死
+- **检索器**：纯 Python 的 BM25 + 字符 bigram（中文不需要分词器），零额外依赖；要换稠密向量只需实现同样的 `search()` 接口
+- **引用**：`tutor.teaching_response` 事件带 `citations: [{id, kind, knowledge_id, title, text, score}]`，`/demo` 里会显示"检索引用"
+- **降级**：检索异常只记日志、不阻塞回答；`RAG_ENABLED=false` 可整体关闭
+
+```dotenv
+RAG_ENABLED=true
+RAG_TOP_K=3
+RAG_MIN_SCORE=0.5
+```
+
+### 工具调用（function calling）
+
+Tutor 回答学生提问时可以调用三个**本地只读工具**，而不是把题库全塞进 prompt：
+
+| 工具 | 作用 | 返回 |
+|---|---|---|
+| `lookup_prerequisites` | 查某知识点的前置知识点 | 前置 id + 名称 |
+| `find_related_questions` | 找同知识点的其它题目 | **只有题干**，不含答案/解析 |
+| `get_mastery` | 查当前学习者的掌握度 | mastery / level / attempts |
+
+- 走 OpenAI 兼容的 `tools` 协议：模型先返回 `tool_calls` → 本地执行 → 以 `role:"tool"` 回填 → 再取最终回答，最多 3 轮
+- 每次调用都会落一条 `tool.invoked` 事件（`calls: [{name, arguments, result}]`），可在 `/events`、`/demo` 事件流里审计
+- 工具执行异常**回给模型**而不是打断对话；网关不支持 `tools`（400/404/422）时**自动退回普通补全**，不会因为没工具就答不出来
+- `LLM_TOOLS_ENABLED=false` 可整体关闭
+
+```dotenv
+LLM_TOOLS_ENABLED=true
+```
+
+### 状态管理（快照 + 事件溯源）
+
+学习者状态分三层，**都不依赖进程内存**：
+
+| 层 | 存哪 | 内容 |
+|---|---|---|
+| 领域状态 | `knowledge_states` / `review_items` | BKT 掌握度、SM-2 复习排期 |
+| Agent 状态 | `agent_states` | Tutor 连错计数、Hint 提示阶梯、Engagement 会话状态 |
+| 对话历史 | `conversations` | 学生与 Tutor 的每一轮问答 |
+
+- **Agent 快照与提交同事务**：`submit_transaction` 的 `snapshot` 回调和 attempt/事件一起提交，所以不会出现"答题记了、提示阶梯没记"。
+- **重启后行为不退化**：新进程 `_ensure_loaded` 会读快照并 `import_state`；如果没有快照，就从 `events` **重放**重建 Tutor/Hint 的计数（`assessment.complete` + `hint.response`），保证"连错两次才给提示"不会因为重启重新计数。
+- **多轮对话**：`/question`、`/message` 会把最近 `CONVERSATION_CONTEXT_MESSAGES`（默认 6）条历史注入 Tutor prompt 的 `<history>` 段，并把这一轮写入 `conversations`；`GET /conversations/{learner_id}` 可查。
+
+```dotenv
+CONVERSATION_CONTEXT_MESSAGES=6
+```
 
 ### 后台维护
 
@@ -499,7 +633,7 @@ CI（`.github/workflows/ci.yml`）在每次 push / PR / 手动触发上跑三个
 - 密码强度策略、密码重置/找回；
 - HttpOnly Cookie / OIDC 接入；
 - PII 脱敏、未成年人监护同意、审计日志长期归档；
-- 异步 Outbox Dispatcher / 死信队列（当前事件已随提交事务落库，但没有外部消息投递与重试）；
+- 异步 Outbox Dispatcher 的**外部投递**（邮件 / webhook / 第三方回调）：当前 worker 只处理进程内任务，没有对外网络的投递与重试；
 - 正式 CD 流水线（目前是容器入口执行迁移 + CI 冒烟验证，还没有 staging/prod 发布与回滚演练）；
 - 完整教师/家长报表和内容审核流程。
 

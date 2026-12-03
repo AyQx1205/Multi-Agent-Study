@@ -52,6 +52,62 @@ async def test_postgres_roundtrip() -> None:
         await store.close()
 
 
+async def test_postgres_jobs_outbox_roundtrip() -> None:
+    """PG 侧的 outbox：入队、去重、SKIP LOCKED 抢占、完成。"""
+    from app.core.jobs import DEAD, DONE, PENDING, JobRecord
+
+    assert DSN
+    store = await PostgresStore.connect(DSN)
+    tag = uuid.uuid4().hex[:8]
+    dedupe = f"pg-job-{tag}"
+    try:
+        first = await store.enqueue_jobs(
+            [JobRecord.new("pg_smoke", {"tag": tag}, dedupe_key=dedupe)]
+        )
+        second = await store.enqueue_jobs(
+            [JobRecord.new("pg_smoke", {"tag": tag}, dedupe_key=dedupe)]
+        )
+        assert first == 1
+        assert second == 0, "dedupe_key 相同的任务不应重复入队"
+
+        now = datetime.now(UTC)
+        claimed = await store.claim_jobs(10, now)
+        mine = [job for job in claimed if job.payload.get("tag") == tag]
+        assert len(mine) == 1
+        assert mine[0].attempts == 1
+
+        await store.finish_job(mine[0].id, DONE)
+        stats = await store.job_stats()
+        assert stats[DONE] >= 1
+        assert PENDING in stats and DEAD in stats
+    finally:
+        await store.close()
+
+
+async def test_postgres_agent_state_and_conversations() -> None:
+    """PG 侧：Agent 状态快照 upsert + 对话读写。"""
+    assert DSN
+    store = await PostgresStore.connect(DSN)
+    learner_id = f"pg-state-{uuid.uuid4().hex[:8]}"
+    try:
+        await store.save_agent_states(
+            learner_id, {"TutorAgent": {"attempts": {"linear_eq": 2}}}
+        )
+        await store.save_agent_states(
+            learner_id, {"TutorAgent": {"attempts": {"linear_eq": 3}}}
+        )
+        loaded = await store.load_agent_states(learner_id)
+        assert loaded["TutorAgent"]["attempts"] == {"linear_eq": 3}
+
+        await store.append_conversation(learner_id, "student", "为什么？")
+        await store.append_conversation(learner_id, "tutor", "先说你的想法")
+        turns = await store.list_conversations(learner_id, limit=10)
+        assert [t["role"] for t in turns] == ["student", "tutor"]
+        assert turns[0]["content"] == "为什么？"
+    finally:
+        await store.close()
+
+
 async def test_postgres_event_append_is_idempotent() -> None:
     assert DSN
     store = await PostgresStore.connect(DSN)

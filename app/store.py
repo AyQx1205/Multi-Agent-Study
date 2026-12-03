@@ -21,7 +21,15 @@ from app.core.accounts import AuditLogEntry, Classroom, Organization, Role, Sess
 from app.core.content import Attempt, Question, QuestionType
 from app.core.errors import BootstrapAlreadyCompletedError, IdempotencyConflictError
 from app.core.events import Event, EventType
+from app.core.jobs import (
+    DEAD,
+    DONE,
+    PENDING,
+    RUNNING,
+    JobRecord,
+)
 from app.core.learner_model import KnowledgeState, LearnerModel
+from app.core.reviews import ReviewTask
 from app.core.spaced_repetition import ReviewItem
 from app.core.timeutil import ensure_utc, parse_iso_utc, utcnow
 
@@ -179,6 +187,60 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at    TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_org_created ON audit_logs(org_id, created_at);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id           TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    payload      TEXT NOT NULL DEFAULT '{}',
+    status       TEXT NOT NULL DEFAULT 'pending',
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    run_after    TEXT NOT NULL,
+    locked_at    TEXT,
+    error        TEXT,
+    dedupe_key   TEXT,
+    created_at   TEXT NOT NULL,
+    updated_at   TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, run_after);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_dedupe
+    ON jobs(dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS agent_states (
+    learner_id    TEXT NOT NULL,
+    agent         TEXT NOT NULL,
+    payload       TEXT NOT NULL DEFAULT '{}',
+    last_event_at TEXT,
+    updated_at    TEXT NOT NULL,
+    PRIMARY KEY (learner_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id             TEXT PRIMARY KEY,
+    learner_id     TEXT NOT NULL,
+    role           TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    correlation_id TEXT,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_learner
+    ON conversations(learner_id, created_at);
+
+CREATE TABLE IF NOT EXISTS review_tasks (
+    id            TEXT PRIMARY KEY,
+    run_id        TEXT NOT NULL,
+    learner_id    TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'tutor_answer',
+    status        TEXT NOT NULL DEFAULT 'pending',
+    payload       TEXT NOT NULL DEFAULT '{}',
+    created_at    TEXT NOT NULL,
+    decided_at    TEXT,
+    decided_by    TEXT,
+    decision      TEXT,
+    final_content TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_review_status ON review_tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_review_learner ON review_tasks(learner_id, created_at);
 """
 
 
@@ -672,6 +734,367 @@ class SqliteStore:
             counts["attempts"] = cursor.rowcount
         return counts
 
+    # ── 后台任务（outbox + worker） ──
+    @staticmethod
+    def _job_from_row(row: sqlite3.Row) -> JobRecord:
+        return JobRecord(
+            id=row["id"],
+            kind=row["kind"],
+            payload=json.loads(row["payload"] or "{}"),
+            status=row["status"],
+            attempts=row["attempts"],
+            max_attempts=row["max_attempts"],
+            run_after=parse_iso_utc(row["run_after"]) or utcnow(),
+            locked_at=parse_iso_utc(row["locked_at"]),
+            error=row["error"],
+            dedupe_key=row["dedupe_key"],
+            created_at=parse_iso_utc(row["created_at"]) or utcnow(),
+            updated_at=parse_iso_utc(row["updated_at"]) or utcnow(),
+        )
+
+    def _insert_jobs_no_commit(self, jobs: list[JobRecord]) -> int:
+        created = 0
+        for job in jobs:
+            cursor = self.conn.execute(
+                """
+                INSERT OR IGNORE INTO jobs
+                    (id, kind, payload, status, attempts, max_attempts,
+                     run_after, locked_at, error, dedupe_key, created_at, updated_at)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    job.id,
+                    job.kind,
+                    json.dumps(job.payload, ensure_ascii=False, default=str),
+                    job.status,
+                    job.attempts,
+                    job.max_attempts,
+                    job.run_after.isoformat(),
+                    job.locked_at.isoformat() if job.locked_at else None,
+                    job.error,
+                    job.dedupe_key,
+                    job.created_at.isoformat(),
+                    job.updated_at.isoformat(),
+                ),
+            )
+            created += max(0, cursor.rowcount)
+        return created
+
+    def enqueue_jobs(self, jobs: list[JobRecord]) -> int:
+        if not jobs:
+            return 0
+        with self.conn:
+            return self._insert_jobs_no_commit(jobs)
+
+    def claim_jobs(
+        self,
+        limit: int,
+        now: datetime,
+        stale_after_seconds: int = 600,
+    ) -> list[JobRecord]:
+        """抢占可执行任务：到期的 pending，以及 worker 崩溃后卡住的 running。
+
+        `attempts` 在抢占时 +1，所以重试次数以「被抢占过几次」计。
+        """
+        current = ensure_utc(now) or utcnow()
+        now_iso = current.isoformat()
+        stale_iso = (current - timedelta(seconds=stale_after_seconds)).isoformat()
+        with self.conn:
+            # 卡在 running 且已经用尽重试的，直接进死信，避免永远占着
+            self.conn.execute(
+                """
+                UPDATE jobs
+                SET status=?, error=COALESCE(error, 'stale worker: exceeded max attempts'),
+                    updated_at=?
+                WHERE status=? AND attempts >= max_attempts
+                  AND locked_at IS NOT NULL AND datetime(locked_at) <= datetime(?)
+                """,
+                (DEAD, now_iso, RUNNING, stale_iso),
+            )
+            rows = self.conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE attempts < max_attempts
+                  AND (
+                        (status=? AND datetime(run_after) <= datetime(?))
+                     OR (status=? AND locked_at IS NOT NULL AND datetime(locked_at) <= datetime(?))
+                  )
+                ORDER BY datetime(run_after)
+                LIMIT ?
+                """,
+                (PENDING, now_iso, RUNNING, stale_iso, max(1, limit)),
+            ).fetchall()
+            if not rows:
+                return []
+            self.conn.executemany(
+                """
+                UPDATE jobs
+                SET status=?, attempts=attempts+1, locked_at=?, updated_at=?
+                WHERE id=?
+                """,
+                [(RUNNING, now_iso, now_iso, row["id"]) for row in rows],
+            )
+            claimed = []
+            for row in rows:
+                record = self._job_from_row(row)
+                record.status = RUNNING
+                record.attempts = row["attempts"] + 1
+                record.locked_at = current
+                record.updated_at = current
+                claimed.append(record)
+            return claimed
+
+    def finish_job(self, job_id: str, status: str, error: str | None = None) -> None:
+        now_iso = utcnow().isoformat()
+        with self.conn:
+            self.conn.execute(
+                "UPDATE jobs SET status=?, locked_at=NULL, error=?, updated_at=? WHERE id=?",
+                (status, error, now_iso, job_id),
+            )
+
+    def reschedule_job(
+        self, job_id: str, run_after: datetime, error: str | None = None
+    ) -> None:
+        now_iso = utcnow().isoformat()
+        with self.conn:
+            self.conn.execute(
+                """
+                UPDATE jobs
+                SET status=?, locked_at=NULL, run_after=?, error=?, updated_at=?
+                WHERE id=?
+                """,
+                (
+                    PENDING,
+                    (ensure_utc(run_after) or utcnow()).isoformat(),
+                    error,
+                    now_iso,
+                    job_id,
+                ),
+            )
+
+    def job_stats(self) -> dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"
+        ).fetchall()
+        stats = {row["status"]: int(row["n"]) for row in rows}
+        for status in (PENDING, RUNNING, DONE, DEAD):
+            stats.setdefault(status, 0)
+        return stats
+
+    def list_due_review_learners(
+        self, now: datetime, limit: int = 50
+    ) -> list[str]:
+        """哪些学习者有到期的复习项（用于后台推送提醒）。"""
+        current = ensure_utc(now) or utcnow()
+        rows = self.conn.execute(
+            """
+            SELECT DISTINCT learner_id FROM review_items
+            WHERE datetime(next_review) <= datetime(?)
+            LIMIT ?
+            """,
+            (current.isoformat(), max(1, limit)),
+        ).fetchall()
+        return [row["learner_id"] for row in rows]
+
+    # ── Agent 状态快照 ──
+    def _save_agent_states_no_commit(
+        self,
+        learner_id: str,
+        states: dict[str, dict],
+        last_event_at: datetime | None = None,
+    ) -> None:
+        now = utcnow().isoformat()
+        event_at = (ensure_utc(last_event_at) or utcnow()).isoformat()
+        for agent, payload in states.items():
+            self.conn.execute(
+                """
+                INSERT INTO agent_states
+                    (learner_id, agent, payload, last_event_at, updated_at)
+                VALUES (?,?,?,?,?)
+                ON CONFLICT(learner_id, agent) DO UPDATE SET
+                    payload=excluded.payload,
+                    last_event_at=excluded.last_event_at,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    learner_id,
+                    agent,
+                    json.dumps(payload, ensure_ascii=False, default=str),
+                    event_at,
+                    now,
+                ),
+            )
+
+    def save_agent_states(
+        self,
+        learner_id: str,
+        states: dict[str, dict],
+        last_event_at: datetime | None = None,
+    ) -> None:
+        if not states:
+            return
+        with self.conn:
+            self._save_agent_states_no_commit(learner_id, states, last_event_at)
+
+    def load_agent_states(self, learner_id: str) -> dict[str, dict]:
+        rows = self.conn.execute(
+            "SELECT agent, payload FROM agent_states WHERE learner_id=?", (learner_id,)
+        ).fetchall()
+        return {row["agent"]: json.loads(row["payload"] or "{}") for row in rows}
+
+    # ── 对话历史 ──
+    def append_conversation(
+        self,
+        learner_id: str,
+        role: str,
+        content: str,
+        correlation_id: str | None = None,
+        created_at: datetime | None = None,
+    ) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO conversations
+                    (id, learner_id, role, content, correlation_id, created_at)
+                VALUES (?,?,?,?,?,?)
+                """,
+                (
+                    uuid.uuid4().hex,
+                    learner_id,
+                    role,
+                    content,
+                    correlation_id,
+                    (ensure_utc(created_at) or utcnow()).isoformat(),
+                ),
+            )
+
+    def list_conversations(self, learner_id: str, limit: int = 20) -> list[dict]:
+        rows = self.conn.execute(
+            """
+            SELECT role, content, correlation_id, created_at
+            FROM conversations
+            WHERE learner_id=?
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            (learner_id, max(1, min(limit, 200))),
+        ).fetchall()
+        return [
+            {
+                "role": row["role"],
+                "content": row["content"],
+                "correlation_id": row["correlation_id"],
+                "created_at": row["created_at"],
+            }
+            for row in reversed(rows)
+        ]
+
+    # ── 人在环：复核任务 ──
+    @staticmethod
+    def _review_from_row(row: sqlite3.Row) -> ReviewTask:
+        return ReviewTask(
+            id=row["id"],
+            run_id=row["run_id"],
+            learner_id=row["learner_id"],
+            kind=row["kind"],
+            status=row["status"],
+            payload=json.loads(row["payload"] or "{}"),
+            created_at=parse_iso_utc(row["created_at"]) or utcnow(),
+            decided_at=parse_iso_utc(row["decided_at"]),
+            decided_by=row["decided_by"],
+            decision=row["decision"],
+            final_content=row["final_content"],
+        )
+
+    def create_review_task(self, task: ReviewTask) -> None:
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO review_tasks
+                    (id, run_id, learner_id, kind, status, payload, created_at,
+                     decided_at, decided_by, decision, final_content)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    task.id,
+                    task.run_id,
+                    task.learner_id,
+                    task.kind,
+                    task.status,
+                    json.dumps(task.payload, ensure_ascii=False, default=str),
+                    task.created_at.isoformat(),
+                    task.decided_at.isoformat() if task.decided_at else None,
+                    task.decided_by,
+                    task.decision,
+                    task.final_content,
+                ),
+            )
+
+    def get_review_task(self, task_id: str) -> ReviewTask | None:
+        row = self.conn.execute(
+            "SELECT * FROM review_tasks WHERE id=?", (task_id,)
+        ).fetchone()
+        return self._review_from_row(row) if row else None
+
+    def list_review_tasks(
+        self,
+        status: str | None = "pending",
+        limit: int = 50,
+        learner_ids: list[str] | None = None,
+    ) -> list[ReviewTask]:
+        clauses: list[str] = []
+        params: list[object] = []
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        if learner_ids is not None:
+            if not learner_ids:
+                return []
+            clauses.append(f"learner_id IN ({','.join('?' for _ in learner_ids)})")
+            params.extend(learner_ids)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 500)))
+        rows = self.conn.execute(
+            f"SELECT * FROM review_tasks {where} ORDER BY created_at DESC, id DESC LIMIT ?",
+            params,
+        ).fetchall()
+        return [self._review_from_row(row) for row in rows]
+
+    def decide_review_task(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        decision: str,
+        final_content: str | None,
+        decided_by: str | None,
+    ) -> bool:
+        """只有 pending 的任务能被决策；返回是否成功（幂等：重复决策返回 False）。"""
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                UPDATE review_tasks
+                SET status=?, decision=?, final_content=?, decided_by=?, decided_at=?
+                WHERE id=? AND status='pending'
+                """,
+                (
+                    status,
+                    decision,
+                    final_content,
+                    decided_by,
+                    utcnow().isoformat(),
+                    task_id,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def count_review_tasks(self, status: str = "pending") -> int:
+        return int(
+            self.conn.execute(
+                "SELECT COUNT(*) AS n FROM review_tasks WHERE status=?", (status,)
+            ).fetchone()["n"]
+        )
+
     # ── WebSocket 一次性 ticket ──
     def create_ws_ticket(
         self,
@@ -1152,8 +1575,10 @@ class SqliteStore:
         model: LearnerModel,
         reviews: dict[str, ReviewItem],
         events: list[Event],
+        jobs: list[JobRecord] | None = None,
+        agent_states: dict[str, dict] | None = None,
     ) -> bool:
-        """原子写入 attempt + mastery + review + events；冲突返回 False。"""
+        """原子写入 attempt + mastery + review + events(+ outbox 任务 + Agent 状态快照)。"""
         try:
             cursor = self.conn.execute(
                 """
@@ -1182,6 +1607,14 @@ class SqliteStore:
             self._save_model_no_commit(model)
             self._save_reviews_no_commit(model.learner_id, reviews)
             self._append_events_no_commit(events)
+            if jobs:
+                # 事务性 outbox：任务和业务数据一起提交，要么都有要么都没有
+                self._insert_jobs_no_commit(jobs)
+            if agent_states:
+                # Agent 内部状态和业务数据同事务落库：重启后提示阶梯不重置
+                self._save_agent_states_no_commit(
+                    model.learner_id, agent_states, attempt.created_at
+                )
             self.conn.commit()
             return True
         except BaseException:

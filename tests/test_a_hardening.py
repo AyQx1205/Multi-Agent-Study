@@ -21,6 +21,7 @@ from app.config import Settings
 from app.content import build_junior_math_graph
 from app.core.content import Question, QuestionType
 from app.core.errors import BootstrapAlreadyCompletedError
+from app.jobs import JobRunner
 from app.orchestrator import AgentOrchestrator
 from app.store import SqliteStore
 from app.store_base import SqliteStoreAdapter
@@ -312,7 +313,7 @@ async def test_llm_is_called_outside_learner_lock_and_transaction() -> None:
                 )
             ]
         )
-        settings = Settings(tutor_llm_for_answers=True)
+        settings = Settings(tutor_llm_for_answers=True, jobs_enabled=True)
         orch = AgentOrchestrator(
             store=adapter, graph=build_junior_math_graph(), settings=settings
         )
@@ -321,9 +322,15 @@ async def test_llm_is_called_outside_learner_lock_and_transaction() -> None:
 
         outcome = await orch.submit_question("s1", "q-a11", "2", idempotency_key="a11-1")
 
-        # 提交链路：模板优先，唯一的 LLM 调用来自事务提交后的 enrich_answer。
+        # 提交本身不调 LLM：讲解被排进 outbox，由 worker 在事务之外执行。
+        assert probe.samples == []
+        assert not any(e.data.get("enriched") for e in outcome.events)
+
+        runner = JobRunner(adapter, orch.job_handlers())
+        assert await runner.run_once() == 1
+
         submit_samples = list(probe.samples)
-        assert submit_samples, "预期提交后会补发一条 LLM 讲解"
+        assert submit_samples, "worker 应该补发一条 LLM 讲解"
         assert all(not s["learner_locked"] for s in submit_samples)
         assert all(not s["store_locked"] for s in submit_samples)
         assert all(s["from_enrichment"] for s in submit_samples)
@@ -334,8 +341,9 @@ async def test_llm_is_called_outside_learner_lock_and_transaction() -> None:
         assert probe.samples
         assert all(not s["learner_locked"] for s in probe.samples)
 
-        # 讲解是在事务提交后补发的
-        assert any(e.data.get("enriched") for e in outcome.events)
+        # 讲解事件已经落库
+        stored = await adapter.get_events("s1")
+        assert any(e.data.get("enriched") for e in stored)
     finally:
         await adapter.close()
         path.unlink(missing_ok=True)

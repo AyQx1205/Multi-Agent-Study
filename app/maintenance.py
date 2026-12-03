@@ -10,6 +10,7 @@ import logging
 from datetime import timedelta
 
 from app.config import Settings
+from app.core.jobs import KIND_DUE_REVIEW, JobRecord
 from app.core.timeutil import utcnow
 from app.metrics import metrics
 from app.ws_manager import ConnectionManager
@@ -46,6 +47,24 @@ async def run_once(
             results[f"history_{kind}"] = count
             if count:
                 metrics.inc("purged_rows_total", value=count, kind=f"history_{kind}")
+
+    # 到期复习提醒：扫到期项，把通知任务投进 outbox（按学习者 + 日期去重）
+    if settings.jobs_enabled:
+        due_learners = await store.list_due_review_learners(  # type: ignore[attr-defined]
+            now, settings.due_review_batch
+        )
+        if due_learners:
+            jobs = [
+                JobRecord.new(
+                    KIND_DUE_REVIEW,
+                    {"learner_id": learner_id},
+                    max_attempts=settings.job_max_attempts,
+                    dedupe_key=f"review:{learner_id}:{now.date().isoformat()}",
+                )
+                for learner_id in due_learners
+            ]
+            enqueued = await store.enqueue_jobs(jobs)  # type: ignore[attr-defined]
+            results["due_review_enqueued"] = enqueued
 
     metrics.inc("maintenance_runs_total")
     return results

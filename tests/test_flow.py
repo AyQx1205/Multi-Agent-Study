@@ -27,7 +27,18 @@ async def test_unknown_learner_progress(orch) -> None:
     assert orch.get_learner_progress("nobody")["status"] == "no_data"
 
 
-async def test_question_flow_returns_assessment_context(orch) -> None:
+async def test_question_flow_returns_teaching_answer(orch) -> None:
+    """默认走 LangGraph 工作流：学生提问应拿到一条 teaching_response。"""
+    events = await orch.ask_question("s1", "arithmetic", "这一步为什么？")
+    responses = [e for e in events if e.type is EventType.TEACHING_RESPONSE]
+    assert responses and responses[0].data["response"]
+
+
+async def test_event_bus_backend_still_emits_assessment_context(make_orch) -> None:
+    """关掉工作流时退回事件总线：assessment.complete 仍然带 student_question 上下文。"""
+    from app.config import Settings
+
+    orch = make_orch(settings=Settings(langgraph_enabled=False))
     events = await orch.ask_question("s1", "arithmetic", "这一步为什么？")
     complete = [e for e in events if e.type is EventType.ASSESSMENT_COMPLETE]
     assert complete and complete[0].data["context"] == "student_question"

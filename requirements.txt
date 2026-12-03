@@ -7,3 +7,7 @@ httpx>=0.28
 asyncpg>=0.30
 alembic>=1.13
 python-dotenv>=1.0
+# 多阶段工作流 + 人在环（interrupt/checkpointer）
+langgraph>=1.2,<2
+# 可选：把 checkpointer 换成 Postgres（LANGGRAPH_CHECKPOINTER=postgres）
+langgraph-checkpoint-postgres>=3.2,<4

@@ -67,7 +67,7 @@ def test_upgrade_fresh_database() -> None:
             "audit_logs",
         } <= tables
         assert {"idempotency_key", "request_fingerprint"} <= columns
-        assert version == ("0004_learners_created_at_default",)
+        assert version == ("0007_review_tasks",)
     finally:
         db.unlink(missing_ok=True)
 

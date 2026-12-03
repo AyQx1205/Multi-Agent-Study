@@ -213,10 +213,25 @@
           <button class="ghost" id="btnReplay" disabled title="用同一个 Idempotency-Key 再交一次，验证幂等">同 key 重放</button>
           <span class="muted" id="hintTip"></span>
         </div>
+        <div class="row" style="margin-top:12px">
+          <input id="ask" placeholder="向 Tutor 提问（会走 RAG 检索 + function calling），例如：绝对值是什么意思？" style="flex:1 1 240px" />
+          <button id="btnAsk">提问</button>
+        </div>
       </div>
 
       <div class="result" id="result"></div>
       <div id="bubbles"></div>
+    </div>
+
+    <div class="card hidden" id="reviewCard">
+      <h2>复核队列 · 人在环</h2>
+      <div class="muted" style="margin-bottom:8px">
+        模型输出被判定为「疑似泄题 / 多问 / 超长」时不会直接发给学生，先挂起等你确认。
+      </div>
+      <div id="reviewList"><div class="muted">暂无待复核回答。</div></div>
+      <div class="row" style="margin-top:10px">
+        <button class="ghost" id="btnReloadReviews">刷新</button>
+      </div>
     </div>
 
     <div class="card hidden" id="progressCard">
@@ -264,6 +279,8 @@
     shownAt: 0,
     started: false,
     eventCount: 0,
+    seenAsync: new Set(),
+    role: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -396,6 +413,11 @@
       $("loginCard").classList.add("hidden");
       $("workCard").classList.remove("hidden");
       $("progressCard").classList.remove("hidden");
+      state.role = body.user.role;
+      if (state.role !== "student") {
+        $("reviewCard").classList.remove("hidden");
+        await loadReviews();
+      }
       toast("登录成功，正在建立 WebSocket…", "ok");
       await connectWs();
       await loadKnowledge();
@@ -590,6 +612,30 @@
     $("btnSubmit").disabled = false;
     $("btnReplay").disabled = !state.lastKey;
     refreshProgress();
+    if (!res.replayed) pollAsyncEvents();
+  }
+
+  /* 后台任务（outbox worker）补发的讲解会晚一点点出现：
+     这里轮询 /events，把新出现的 enriched 讲解补进事件流和气泡。 */
+  function pollAsyncEvents() {
+    const startedAt = Date.now();
+    const timer = setInterval(async function () {
+      if (Date.now() - startedAt > 10000) { clearInterval(timer); return; }
+      try {
+        const data = await api("/events/" + state.user.id + "?limit=20");
+        (data.events || []).forEach(function (e) {
+          const d = e.data || {};
+          if (!d.enriched) return;
+          const key = e.timestamp + "|" + (d.response || "").slice(0, 24);
+          if (state.seenAsync.has(key)) return;
+          state.seenAsync.add(key);
+          renderEvent(e);
+          addBubble("tutor", "TutorAgent · 后台讲解（outbox worker）", d.response);
+        });
+      } catch (err) {
+        if (err.status === 401) clearInterval(timer);
+      }
+    }, 1500);
   }
 
   function addBubble(kind, who, text) {
@@ -597,6 +643,64 @@
     el.className = "bubble " + kind;
     el.innerHTML = '<div class="who">' + esc(who) + '</div><div>' + esc(text) + "</div>";
     $("bubbles").appendChild(el);
+  }
+
+  function renderCitations(citations) {
+    if (!citations || !citations.length) return;
+    const el = document.createElement("div");
+    el.className = "bubble hint";
+    el.innerHTML =
+      '<div class="who">检索引用 · RAG（BM25）</div>' +
+      citations
+        .map(function (c, i) {
+          return (
+            '<div style="margin-top:4px;font-size:12px">' +
+            "[" + (i + 1) + "] " + esc(c.title || "") +
+            ' <span class="muted">' + esc(c.knowledge_id || "") + " · " + esc(c.score) + "</span>" +
+            '<div class="muted">' + esc(c.text || "") + "</div></div>"
+          );
+        })
+        .join("");
+    $("bubbles").appendChild(el);
+  }
+
+  /* 向 Tutor 提问：演示 RAG 检索 + function calling + 工具审计 */
+  async function askTutor() {
+    const text = $("ask").value.trim();
+    if (!text) { toast("先写一句问题", "bad"); return; }
+    const knowledgeId = $("kp").value || "general";
+    try {
+      const data = await api("/question", {
+        method: "POST",
+        body: JSON.stringify({ knowledge_id: knowledgeId, question: text }),
+      });
+      (data.events || []).forEach(function (e, i) {
+        setTimeout(function () { renderEvent(e); }, i * 100);
+      });
+      renderTutorAnswer(data.events || []);
+      $("ask").value = "";
+    } catch (err) {
+      toast(describeError(err), "bad");
+    }
+  }
+
+  function renderTutorAnswer(events) {
+    const typeOf = function (e) { return e.type || e.event_type; };
+    const teaching = events.filter(function (e) { return typeOf(e) === "tutor.teaching_response"; }).pop();
+    const tool = events.filter(function (e) { return typeOf(e) === "tool.invoked"; }).pop();
+    if (tool) {
+      const names = (tool.data.calls || []).map(function (c) { return c.name; }).join("、");
+      addBubble("hint", "工具调用 · function calling", names || "（无）");
+    }
+    if (teaching) {
+      if (teaching.data && teaching.data.pending_review) {
+        addBubble("warn", "等待老师确认", teaching.data.response);
+        pollReviewedAnswer(teaching.data.review_id);
+      } else {
+        addBubble("tutor", "TutorAgent · 回答", teaching.data.response);
+        renderCitations(teaching.data.citations);
+      }
+    }
   }
 
   /* ── 进度 ── */
@@ -617,6 +721,99 @@
     }
   }
 
+  /* ── 人在环：老师复核队列 ── */
+  async function loadReviews() {
+    const box = $("reviewList");
+    if (!box) return;
+    try {
+      const data = await api("/reviews?status=pending&limit=20");
+      const items = data.items || [];
+      if (!items.length) {
+        box.innerHTML = '<div class="muted">暂无待复核回答。</div>';
+        return;
+      }
+      box.innerHTML = "";
+      items.forEach(function (item) {
+        const el = document.createElement("div");
+        el.className = "bubble warn";
+        el.innerHTML =
+          '<div class="who">学生 ' + esc(item.learner_id.slice(0, 8)) + " · " +
+          esc(item.knowledge_id || "") + " · 拦截原因：" + esc(item.reason || "") + "</div>" +
+          '<div style="margin:4px 0"><b>学生问：</b>' + esc(item.question || "") + "</div>" +
+          '<div><b>模型草稿：</b>' + esc(item.draft || "") + "</div>";
+        const row = document.createElement("div");
+        row.className = "row";
+        row.style.marginTop = "8px";
+
+        const approve = document.createElement("button");
+        approve.className = "primary";
+        approve.textContent = "通过";
+        approve.onclick = function () { decideReview(item.id, "approve"); };
+
+        const edit = document.createElement("button");
+        edit.textContent = "改写后发出";
+        edit.onclick = function () {
+          const text = window.prompt("改写内容（发给学生）", item.draft || "");
+          if (!text) return;
+          decideReview(item.id, "edit", text);
+        };
+
+        const reject = document.createElement("button");
+        reject.className = "ghost";
+        reject.textContent = "打回";
+        reject.onclick = function () { decideReview(item.id, "reject"); };
+
+        row.appendChild(approve);
+        row.appendChild(edit);
+        row.appendChild(reject);
+        el.appendChild(row);
+        box.appendChild(el);
+      });
+    } catch (err) {
+      box.innerHTML = '<div class="muted">加载失败：' + esc(describeError(err)) + "</div>";
+    }
+  }
+
+  async function decideReview(id, decision, content) {
+    try {
+      const body = { decision: decision };
+      if (content) body.content = content;
+      await api("/reviews/" + encodeURIComponent(id) + "/decide", {
+        method: "POST",
+        body: JSON.stringify(body),
+      });
+      toast("已" + (decision === "reject" ? "打回" : "处理") + "，学生那边会收到通知", "ok");
+      await loadReviews();
+      await refreshProgress();
+    } catch (err) {
+      toast(describeError(err), "bad");
+    }
+  }
+
+  /* 学生端：等待老师确认后，轮询拿到最终回答 */
+  function pollReviewedAnswer(reviewId) {
+    const startedAt = Date.now();
+    const timer = setInterval(async function () {
+      if (Date.now() - startedAt > 60000) { clearInterval(timer); return; }
+      try {
+        const data = await api("/events/" + state.user.id + "?limit=30");
+        const delivered = (data.events || []).filter(function (e) {
+          return (e.type || e.event_type) === "tutor.teaching_response" &&
+            e.data && e.data.delivered_after_review &&
+            (!reviewId || e.data.review_id === reviewId);
+        }).pop();
+        if (delivered) {
+          clearInterval(timer);
+          renderEvent(delivered);
+          addBubble("tutor", "TutorAgent · 老师已确认", delivered.data.response);
+          renderCitations(delivered.data.citations);
+        }
+      } catch (err) {
+        if (err.status === 401) clearInterval(timer);
+      }
+    }, 1500);
+  }
+
   /* ── 绑定 ── */
   $("btnLogin").onclick = login;
   $("password").addEventListener("keydown", function (e) {
@@ -624,6 +821,11 @@
   });
   $("btnSubmit").onclick = function () { submit(false); };
   $("btnReplay").onclick = function () { submit(true); };
+  $("btnAsk").onclick = askTutor;
+  $("btnReloadReviews").onclick = loadReviews;
+  $("ask").addEventListener("keydown", function (e) {
+    if (e.key === "Enter") askTutor();
+  });
   $("answer").addEventListener("keydown", function (e) {
     if (e.key === "Enter") submit(false);
   });

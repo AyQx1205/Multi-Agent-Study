@@ -23,7 +23,9 @@ from app.core.accounts import AuditLogEntry, Classroom, Organization, Role, Sess
 from app.core.content import Attempt, Question, QuestionType
 from app.core.errors import BootstrapAlreadyCompletedError, IdempotencyConflictError
 from app.core.events import Event, EventType
+from app.core.jobs import DEAD, DONE, PENDING, RUNNING, JobRecord
 from app.core.learner_model import KnowledgeState, LearnerModel
+from app.core.reviews import ReviewTask
 from app.core.spaced_repetition import ReviewItem
 from app.core.timeutil import ensure_utc, utcnow
 from app.store import _question_signature
@@ -190,6 +192,60 @@ CREATE TABLE IF NOT EXISTS audit_logs (
     created_at    TIMESTAMPTZ NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_audit_org_created ON audit_logs(org_id, created_at);
+
+CREATE TABLE IF NOT EXISTS jobs (
+    id           TEXT PRIMARY KEY,
+    kind         TEXT NOT NULL,
+    payload      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status       TEXT NOT NULL DEFAULT 'pending',
+    attempts     INTEGER NOT NULL DEFAULT 0,
+    max_attempts INTEGER NOT NULL DEFAULT 3,
+    run_after    TIMESTAMPTZ NOT NULL,
+    locked_at    TIMESTAMPTZ,
+    error        TEXT,
+    dedupe_key   TEXT,
+    created_at   TIMESTAMPTZ NOT NULL,
+    updated_at   TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_jobs_claim ON jobs(status, run_after);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_dedupe
+    ON jobs(dedupe_key) WHERE dedupe_key IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS agent_states (
+    learner_id    TEXT NOT NULL,
+    agent         TEXT NOT NULL,
+    payload       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_event_at TIMESTAMPTZ,
+    updated_at    TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (learner_id, agent)
+);
+
+CREATE TABLE IF NOT EXISTS conversations (
+    id             TEXT PRIMARY KEY,
+    learner_id     TEXT NOT NULL,
+    role           TEXT NOT NULL,
+    content        TEXT NOT NULL,
+    correlation_id TEXT,
+    created_at     TIMESTAMPTZ NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_conversations_learner
+    ON conversations(learner_id, created_at);
+
+CREATE TABLE IF NOT EXISTS review_tasks (
+    id            TEXT PRIMARY KEY,
+    run_id        TEXT NOT NULL,
+    learner_id    TEXT NOT NULL,
+    kind          TEXT NOT NULL DEFAULT 'tutor_answer',
+    status        TEXT NOT NULL DEFAULT 'pending',
+    payload       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at    TIMESTAMPTZ NOT NULL,
+    decided_at    TIMESTAMPTZ,
+    decided_by    TEXT,
+    decision      TEXT,
+    final_content TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_review_status ON review_tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_review_learner ON review_tasks(learner_id, created_at);
 """
 
 
@@ -509,6 +565,8 @@ class PostgresStore:
             [LearnerModel, dict[str, ReviewItem]],
             Awaitable[tuple[Attempt, list[Event]]],
         ],
+        jobs: list[JobRecord] | None = None,
+        snapshot: Callable[[], dict[str, dict]] | None = None,
     ) -> tuple[Attempt, list[Event], bool]:
         """单事务完成幂等检查、attempt、mastery、review、events。
 
@@ -575,7 +633,386 @@ class PostgresStore:
                 await self._save_model_conn(conn, model)
                 await self._save_reviews_conn(conn, learner_id, reviews)
                 await self._append_events_conn(conn, events)
+                if jobs:
+                    await self._insert_jobs_conn(conn, jobs)
+                if snapshot is not None:
+                    await self._save_agent_states_conn(
+                        conn,
+                        learner_id,
+                        snapshot(),
+                        _utc(attempt.created_at),
+                    )
                 return attempt, events, False
+
+    # ── 后台任务（outbox + worker） ──
+    @staticmethod
+    def _job_from_row(row: Any) -> JobRecord:
+        # asyncpg 把 JSONB 解码成字符串，这里统一转回 dict
+        raw = row["payload"]
+        payload = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        return JobRecord(
+            id=row["id"],
+            kind=row["kind"],
+            payload=payload,
+            status=row["status"],
+            attempts=row["attempts"],
+            max_attempts=row["max_attempts"],
+            run_after=row["run_after"],
+            locked_at=row["locked_at"],
+            error=row["error"],
+            dedupe_key=row["dedupe_key"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+        )
+
+    @staticmethod
+    def _job_values(job: JobRecord) -> tuple:
+        return (
+            job.id,
+            job.kind,
+            json.dumps(job.payload, ensure_ascii=False, default=str),
+            job.status,
+            job.attempts,
+            job.max_attempts,
+            _utc(job.run_after),
+            _utc(job.locked_at),
+            job.error,
+            job.dedupe_key,
+            _utc(job.created_at),
+            _utc(job.updated_at),
+        )
+
+    _JOB_INSERT_SQL = """
+        INSERT INTO jobs
+            (id, kind, payload, status, attempts, max_attempts,
+             run_after, locked_at, error, dedupe_key, created_at, updated_at)
+        VALUES($1,$2,$3::jsonb,$4,$5,$6,$7,$8,$9,$10,$11,$12)
+        ON CONFLICT DO NOTHING
+        RETURNING id
+    """
+
+    async def _insert_jobs_conn(self, conn: Any, jobs: list[JobRecord]) -> int:
+        inserted = 0
+        for job in jobs:
+            row = await conn.fetchval(self._JOB_INSERT_SQL, *self._job_values(job))
+            inserted += 1 if row else 0
+        return inserted
+
+    async def enqueue_jobs(self, jobs: list[JobRecord]) -> int:
+        if not jobs:
+            return 0
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                return await self._insert_jobs_conn(conn, jobs)
+
+    async def claim_jobs(
+        self, limit: int, now: datetime, stale_after_seconds: int = 600
+    ) -> list[JobRecord]:
+        current = _utc(now)
+        stale = _utc(now - timedelta(seconds=stale_after_seconds))
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    """
+                    UPDATE jobs
+                    SET status=$1, error=COALESCE(error, 'stale worker: exceeded max attempts'),
+                        updated_at=$2
+                    WHERE status=$3 AND attempts >= max_attempts
+                      AND locked_at IS NOT NULL AND locked_at <= $4
+                    """,
+                    DEAD,
+                    current,
+                    RUNNING,
+                    stale,
+                )
+                rows = await conn.fetch(
+                    """
+                    WITH due AS (
+                        SELECT id FROM jobs
+                        WHERE attempts < max_attempts
+                          AND (
+                                (status='pending' AND run_after <= $1)
+                             OR (status='running' AND locked_at IS NOT NULL
+                                 AND locked_at <= $2)
+                          )
+                        ORDER BY run_after
+                        LIMIT $3
+                        FOR UPDATE SKIP LOCKED
+                    )
+                    UPDATE jobs j
+                    SET status='running', attempts=j.attempts+1,
+                        locked_at=$1, updated_at=$1
+                    FROM due
+                    WHERE j.id = due.id
+                    RETURNING j.*
+                    """,
+                    current,
+                    stale,
+                    max(1, limit),
+                )
+        return [self._job_from_row(row) for row in rows]
+
+    async def finish_job(
+        self, job_id: str, status: str, error: str | None = None
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE jobs SET status=$1, locked_at=NULL, error=$2, updated_at=$3 WHERE id=$4",
+                status,
+                error,
+                datetime.now(UTC),
+                job_id,
+            )
+
+    async def reschedule_job(
+        self, job_id: str, run_after: datetime, error: str | None = None
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                UPDATE jobs
+                SET status=$1, locked_at=NULL, run_after=$2, error=$3, updated_at=$4
+                WHERE id=$5
+                """,
+                PENDING,
+                _utc(run_after),
+                error,
+                datetime.now(UTC),
+                job_id,
+            )
+
+    async def job_stats(self) -> dict[str, int]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch("SELECT status, COUNT(*) AS n FROM jobs GROUP BY status")
+        stats = {row["status"]: int(row["n"]) for row in rows}
+        for status in (PENDING, RUNNING, DONE, DEAD):
+            stats.setdefault(status, 0)
+        return stats
+
+    async def list_due_review_learners(self, now: datetime, limit: int = 50) -> list[str]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT DISTINCT learner_id FROM review_items
+                WHERE next_review <= $1
+                LIMIT $2
+                """,
+                _utc(now),
+                max(1, limit),
+            )
+        return [row["learner_id"] for row in rows]
+
+    # ── Agent 状态快照 / 对话 ──
+    async def _save_agent_states_conn(
+        self,
+        conn: Any,
+        learner_id: str,
+        states: dict[str, dict],
+        last_event_at: datetime | None = None,
+    ) -> None:
+        if not states:
+            return
+        now = datetime.now(UTC)
+        event_at = _utc(last_event_at) or now
+        await conn.executemany(
+            """
+            INSERT INTO agent_states
+                (learner_id, agent, payload, last_event_at, updated_at)
+            VALUES($1,$2,$3::jsonb,$4,$5)
+            ON CONFLICT (learner_id, agent) DO UPDATE SET
+                payload=excluded.payload,
+                last_event_at=excluded.last_event_at,
+                updated_at=excluded.updated_at
+            """,
+            [
+                (
+                    learner_id,
+                    agent,
+                    json.dumps(payload, ensure_ascii=False, default=str),
+                    event_at,
+                    now,
+                )
+                for agent, payload in states.items()
+            ],
+        )
+
+    async def save_agent_states(
+        self, learner_id: str, states: dict[str, dict], last_event_at: Any = None
+    ) -> None:
+        if not states:
+            return
+        async with self.pool.acquire() as conn:
+            async with conn.transaction():
+                await self._save_agent_states_conn(
+                    conn, learner_id, states, _utc(last_event_at)
+                )
+
+    async def load_agent_states(self, learner_id: str) -> dict[str, dict]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT agent, payload FROM agent_states WHERE learner_id=$1",
+                learner_id,
+            )
+        result: dict[str, dict] = {}
+        for row in rows:
+            raw = row["payload"]
+            result[row["agent"]] = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        return result
+
+    async def append_conversation(
+        self,
+        learner_id: str,
+        role: str,
+        content: str,
+        correlation_id: str | None = None,
+        created_at: Any = None,
+    ) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO conversations
+                    (id, learner_id, role, content, correlation_id, created_at)
+                VALUES($1,$2,$3,$4,$5,$6)
+                """,
+                uuid.uuid4().hex,
+                learner_id,
+                role,
+                content,
+                correlation_id,
+                _utc(created_at) or datetime.now(UTC),
+            )
+
+    async def list_conversations(self, learner_id: str, limit: int = 20) -> list[dict]:
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                """
+                SELECT role, content, correlation_id, created_at
+                FROM conversations
+                WHERE learner_id=$1
+                ORDER BY created_at DESC, id DESC
+                LIMIT $2
+                """,
+                learner_id,
+                max(1, min(limit, 200)),
+            )
+        return [
+            {
+                "role": row["role"],
+                "content": row["content"],
+                "correlation_id": row["correlation_id"],
+                "created_at": row["created_at"].isoformat(),
+            }
+            for row in reversed(rows)
+        ]
+
+    # ── 人在环：复核任务 ──
+    @staticmethod
+    def _review_from_row(row: Any) -> ReviewTask:
+        raw = row["payload"]
+        payload = json.loads(raw) if isinstance(raw, str) else (raw or {})
+        return ReviewTask(
+            id=row["id"],
+            run_id=row["run_id"],
+            learner_id=row["learner_id"],
+            kind=row["kind"],
+            status=row["status"],
+            payload=payload,
+            created_at=row["created_at"],
+            decided_at=row["decided_at"],
+            decided_by=row["decided_by"],
+            decision=row["decision"],
+            final_content=row["final_content"],
+        )
+
+    async def create_review_task(self, task: ReviewTask) -> None:
+        async with self.pool.acquire() as conn:
+            await conn.execute(
+                """
+                INSERT INTO review_tasks
+                    (id, run_id, learner_id, kind, status, payload, created_at,
+                     decided_at, decided_by, decision, final_content)
+                VALUES($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11)
+                """,
+                task.id,
+                task.run_id,
+                task.learner_id,
+                task.kind,
+                task.status,
+                json.dumps(task.payload, ensure_ascii=False, default=str),
+                _utc(task.created_at),
+                _utc(task.decided_at),
+                task.decided_by,
+                task.decision,
+                task.final_content,
+            )
+
+    async def get_review_task(self, task_id: str) -> ReviewTask | None:
+        async with self.pool.acquire() as conn:
+            row = await conn.fetchrow("SELECT * FROM review_tasks WHERE id=$1", task_id)
+        return self._review_from_row(row) if row else None
+
+    async def list_review_tasks(
+        self,
+        status: str | None = "pending",
+        limit: int = 50,
+        learner_ids: list[str] | None = None,
+    ) -> list[ReviewTask]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            params.append(status)
+            clauses.append(f"status=${len(params)}")
+        if learner_ids is not None:
+            if not learner_ids:
+                return []
+            params.append(learner_ids)
+            clauses.append(f"learner_id = ANY(${len(params)}::text[])")
+        params.append(max(1, min(limit, 500)))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                f"""
+                SELECT * FROM review_tasks {where}
+                ORDER BY created_at DESC, id DESC
+                LIMIT ${len(params)}
+                """,
+                *params,
+            )
+        return [self._review_from_row(row) for row in rows]
+
+    async def decide_review_task(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        decision: str,
+        final_content: str | None,
+        decided_by: str | None,
+    ) -> bool:
+        async with self.pool.acquire() as conn:
+            result = await conn.execute(
+                """
+                UPDATE review_tasks
+                SET status=$1, decision=$2, final_content=$3, decided_by=$4, decided_at=$5
+                WHERE id=$6 AND status='pending'
+                """,
+                status,
+                decision,
+                final_content,
+                decided_by,
+                datetime.now(UTC),
+                task_id,
+            )
+        return result == "UPDATE 1"
+
+    async def count_review_tasks(self, status: str = "pending") -> int:
+        async with self.pool.acquire() as conn:
+            return int(
+                await conn.fetchval(
+                    "SELECT COUNT(*) FROM review_tasks WHERE status=$1", status
+                )
+                or 0
+            )
 
     # ── 组织 / 用户 / 班级 / 会话 ──
     @staticmethod

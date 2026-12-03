@@ -10,7 +10,7 @@ from typing import Any
 from app.agents.base import BaseAgent
 from app.core.cache import BoundedCache
 from app.core.events import Event, EventType
-from app.core.timeutil import ensure_utc, utcnow
+from app.core.timeutil import ensure_utc, parse_iso_utc, utcnow
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,42 @@ class LearnerEngagement:
         self.consecutive_errors = 0
         self.consecutive_correct = 0
         self.encouragement_count = 0
+
+    # ── 可序列化状态：随提交事务落库，重启后恢复 ──
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "state": self.state.value,
+            "recent_results": list(self.recent_results[-20:]),
+            "recent_response_times": list(self.recent_response_times[-20:]),
+            "session_start": self.session_start.isoformat(),
+            "last_activity": self.last_activity.isoformat(),
+            "consecutive_errors": self.consecutive_errors,
+            "consecutive_correct": self.consecutive_correct,
+            "total_interactions": self.total_interactions,
+            "encouragement_count": self.encouragement_count,
+        }
+
+    def from_payload(self, payload: dict[str, Any]) -> None:
+        if not payload:
+            return
+        try:
+            self.state = LearningState(payload.get("state", LearningState.FOCUSED.value))
+        except ValueError:
+            self.state = LearningState.FOCUSED
+        self.recent_results = [bool(x) for x in (payload.get("recent_results") or [])][-20:]
+        self.recent_response_times = [
+            float(x) for x in (payload.get("recent_response_times") or [])
+        ][-20:]
+        session_start = parse_iso_utc(payload.get("session_start"))
+        if session_start is not None:
+            self.session_start = session_start
+        last_activity = parse_iso_utc(payload.get("last_activity"))
+        if last_activity is not None:
+            self.last_activity = last_activity
+        self.consecutive_errors = int(payload.get("consecutive_errors", 0))
+        self.consecutive_correct = int(payload.get("consecutive_correct", 0))
+        self.total_interactions = int(payload.get("total_interactions", 0))
+        self.encouragement_count = int(payload.get("encouragement_count", 0))
 
 
 class EngagementAgent(BaseAgent):
@@ -140,6 +176,15 @@ class EngagementAgent(BaseAgent):
 
         eng.recent_results = eng.recent_results[-20:]
         eng.recent_response_times = eng.recent_response_times[-20:]
+
+    def export_state(self, learner_id: str) -> dict[str, Any]:
+        eng = self._engagements.get(learner_id)
+        return eng.to_payload() if eng is not None else {}
+
+    def import_state(self, learner_id: str, payload: dict[str, Any]) -> None:
+        if not payload:
+            return
+        self._get(learner_id).from_payload(payload)
 
     async def start_idle_watcher(self, interval: float = 30.0) -> None:
         """后台定时器：解决「IDLE 只在答题时才判定」的死代码问题。"""

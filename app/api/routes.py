@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse
@@ -12,7 +12,13 @@ from app.api.deps import ensure_learner_access, get_principal, require_roles
 from app.config import get_settings
 from app.content import content_summary
 from app.core.accounts import Principal, Role
-from app.core.errors import IdempotencyConflictError, QuestionNotFoundError
+from app.core.errors import (
+    IdempotencyConflictError,
+    QuestionNotFoundError,
+    ReviewAlreadyDecidedError,
+    ReviewNotFoundError,
+)
+from app.core.reviews import ReviewTask
 from app.metrics import metrics
 
 router = APIRouter(tags=["education"])
@@ -78,6 +84,7 @@ async def health_check(request: Request) -> dict[str, Any]:
         "agents": len(agents),
         "storage": orch.store.name if orch.store else "memory",
         "llm": getattr(request.app.state, "llm_mode", "unknown"),
+        "checkpointer": getattr(request.app.state, "checkpointer_mode", "memory"),
         "content": content_summary(),
     }
 
@@ -89,8 +96,16 @@ async def liveness() -> dict[str, str]:
 
 
 @router.get("/metrics")
-async def metrics_endpoint() -> PlainTextResponse:
+async def metrics_endpoint(request: Request) -> PlainTextResponse:
     """Prometheus 文本格式指标；内网抓取，勿暴露到公网。"""
+    orch = getattr(request.app.state, "orchestrator", None)
+    if orch is not None and orch.store is not None:
+        # 队列深度只能从库里读，这里顺手刷新成 gauge
+        try:
+            for status, count in (await orch.store.job_stats()).items():
+                metrics.set_gauge("jobs", count, status=status)
+        except Exception:  # pragma: no cover - 指标失败不能影响抓取
+            pass
     return PlainTextResponse(metrics.render())
 
 
@@ -277,6 +292,22 @@ async def get_events(
     return {"learner_id": learner_id, "events": _serialize(events, limit=len(events))}
 
 
+@router.get("/conversations/{learner_id}")
+async def get_conversations(
+    learner_id: str,
+    request: Request,
+    limit: int = Query(default=20, ge=1, le=200),
+    principal: Principal = Depends(get_principal),
+) -> dict[str, Any]:
+    """多轮对话记录（按时间正序返回）。"""
+    await ensure_learner_access(request, principal, learner_id)
+    store = request.app.state.orchestrator.store
+    if store is None:
+        return {"learner_id": learner_id, "count": 0, "items": []}
+    items = await store.list_conversations(learner_id, limit)
+    return {"learner_id": learner_id, "count": len(items), "items": items}
+
+
 @router.get("/attempts/{learner_id}")
 async def get_attempts(
     learner_id: str,
@@ -303,6 +334,95 @@ async def get_attempts(
             for attempt in attempts
         ],
     }
+
+
+class ReviewDecisionRequest(BaseModel):
+    decision: Literal["approve", "edit", "reject"]
+    content: str | None = Field(default=None, max_length=500)
+
+
+def _serialize_review(task: ReviewTask) -> dict[str, Any]:
+    payload = task.payload or {}
+    return {
+        "id": task.id,
+        "learner_id": task.learner_id,
+        "kind": task.kind,
+        "status": task.status,
+        "question": payload.get("question"),
+        "knowledge_id": payload.get("knowledge_id"),
+        "draft": payload.get("draft"),
+        "reason": payload.get("reason"),
+        "citations": payload.get("citations") or [],
+        "created_at": task.created_at.isoformat(),
+        "decided_at": task.decided_at.isoformat() if task.decided_at else None,
+        "decided_by": task.decided_by,
+        "decision": task.decision,
+        "final_content": task.final_content,
+    }
+
+
+async def _reviewer_learner_ids(request: Request, principal: Principal) -> list[str]:
+    """老师只能看自己班的学生，管理员限本组织。"""
+    store = request.app.state.orchestrator.store
+    if principal.is_admin:
+        return [user.id for user in await store.list_users(principal.org_id)]
+
+    user = await store.get_user_by_id(principal.user_id)
+    if user is None:
+        return []
+    learner_ids: set[str] = set()
+    for classroom in await store.list_classes_for_user(user):
+        for student in await store.list_class_students(classroom.id):
+            learner_ids.add(student.id)
+    return sorted(learner_ids)
+
+
+@router.get("/reviews")
+async def list_reviews(
+    request: Request,
+    status: str = Query(default="pending", max_length=20),
+    limit: int = Query(default=50, ge=1, le=200),
+    principal: Principal = Depends(require_roles(Role.ADMIN, Role.TEACHER)),
+) -> dict[str, Any]:
+    """待复核的回答（人在环）。"""
+    orch = request.app.state.orchestrator
+    learner_ids = await _reviewer_learner_ids(request, principal)
+    tasks = await orch.list_reviews(status or None, limit, learner_ids)
+    return {"count": len(tasks), "items": [_serialize_review(task) for task in tasks]}
+
+
+@router.post("/reviews/{task_id}/decide")
+async def decide_review(
+    task_id: str,
+    req: ReviewDecisionRequest,
+    request: Request,
+    principal: Principal = Depends(require_roles(Role.ADMIN, Role.TEACHER)),
+) -> dict[str, Any]:
+    """老师决定：通过 / 改写后发出 / 打回。"""
+    orch = request.app.state.orchestrator
+    task = await orch.get_review(task_id)
+    if task is None:
+        raise HTTPException(status_code=404, detail="review task not found")
+
+    learner_ids = await _reviewer_learner_ids(request, principal)
+    if task.learner_id not in learner_ids:
+        raise HTTPException(status_code=403, detail="learner is outside your classes")
+
+    if req.decision == "edit" and not (req.content or "").strip():
+        raise HTTPException(status_code=422, detail="edit requires content")
+
+    try:
+        result = await orch.decide_review(
+            task_id,
+            decision=req.decision,
+            content=req.content,
+            reviewer_id=principal.user_id,
+        )
+    except ReviewNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="review task not found") from exc
+    except ReviewAlreadyDecidedError as exc:
+        raise HTTPException(status_code=409, detail="review task already decided") from exc
+    return result
 
 
 @router.get("/knowledge-graph")

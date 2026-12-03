@@ -18,7 +18,9 @@ from app.core.accounts import AuditLogEntry, Classroom, Organization, Role, Sess
 from app.core.content import Attempt, Question
 from app.core.errors import IdempotencyConflictError
 from app.core.events import Event
+from app.core.jobs import JobRecord
 from app.core.learner_model import LearnerModel
+from app.core.reviews import ReviewTask
 from app.core.spaced_repetition import ReviewItem
 from app.store import SqliteStore
 
@@ -67,7 +69,70 @@ class Store(Protocol):
             [LearnerModel, dict[str, ReviewItem]],
             Awaitable[tuple[Attempt, list[Event]]],
         ],
+        jobs: list[JobRecord] | None = None,
+        snapshot: Callable[[], dict[str, dict]] | None = None,
     ) -> tuple[Attempt, list[Event], bool]: ...
+
+    async def save_agent_states(
+        self, learner_id: str, states: dict[str, dict], last_event_at: Any = None
+    ) -> None: ...
+
+    async def load_agent_states(self, learner_id: str) -> dict[str, dict]: ...
+
+    async def append_conversation(
+        self,
+        learner_id: str,
+        role: str,
+        content: str,
+        correlation_id: str | None = None,
+        created_at: Any = None,
+    ) -> None: ...
+
+    async def list_conversations(self, learner_id: str, limit: int = 20) -> list[dict]: ...
+
+    # ── 人在环：复核任务 ──
+    async def create_review_task(self, task: ReviewTask) -> None: ...
+
+    async def get_review_task(self, task_id: str) -> ReviewTask | None: ...
+
+    async def list_review_tasks(
+        self,
+        status: str | None = "pending",
+        limit: int = 50,
+        learner_ids: list[str] | None = None,
+    ) -> list[ReviewTask]: ...
+
+    async def decide_review_task(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        decision: str,
+        final_content: str | None,
+        decided_by: str | None,
+    ) -> bool: ...
+
+    async def count_review_tasks(self, status: str = "pending") -> int: ...
+
+    async def enqueue_jobs(self, jobs: list[JobRecord]) -> int: ...
+
+    async def claim_jobs(
+        self, limit: int, now: Any, stale_after_seconds: int = 600
+    ) -> list[JobRecord]: ...
+
+    async def finish_job(
+        self, job_id: str, status: str, error: str | None = None
+    ) -> None: ...
+
+    async def reschedule_job(
+        self, job_id: str, run_after: Any, error: str | None = None
+    ) -> None: ...
+
+    async def job_stats(self) -> dict[str, int]: ...
+
+    async def list_due_review_learners(
+        self, now: Any, limit: int = 50
+    ) -> list[str]: ...
 
     async def get_attempt_by_idempotency(
         self, learner_id: str, idempotency_key: str
@@ -242,6 +307,8 @@ class SqliteStoreAdapter:
             [LearnerModel, dict[str, ReviewItem]],
             Awaitable[tuple[Attempt, list[Event]]],
         ],
+        jobs: list[JobRecord] | None = None,
+        snapshot: Callable[[], dict[str, dict]] | None = None,
     ) -> tuple[Attempt, list[Event], bool]:
         """在同一个 SQLite 写事务里完成幂等检查和所有落库。
 
@@ -261,12 +328,15 @@ class SqliteStoreAdapter:
 
             try:
                 attempt, events = await build(model, reviews)
+                states = snapshot() if snapshot is not None else None
                 created = await asyncio.to_thread(
                     self._inner.finish_submission,
                     attempt,
                     model,
                     reviews,
                     events,
+                    jobs or [],
+                    states or {},
                 )
                 if created:
                     return attempt, events, False
@@ -305,6 +375,106 @@ class SqliteStoreAdapter:
 
     async def count_users(self) -> int:
         return await self._call(self._inner.count_users)
+
+    # ── 后台任务 ──
+    async def enqueue_jobs(self, jobs: list[JobRecord]) -> int:
+        if not jobs:
+            return 0
+        return await self._call(self._inner.enqueue_jobs, jobs)
+
+    async def claim_jobs(
+        self, limit: int, now: Any, stale_after_seconds: int = 600
+    ) -> list[JobRecord]:
+        return await self._call(
+            self._inner.claim_jobs, limit, now, stale_after_seconds
+        )
+
+    async def finish_job(
+        self, job_id: str, status: str, error: str | None = None
+    ) -> None:
+        await self._call(self._inner.finish_job, job_id, status, error)
+
+    async def reschedule_job(
+        self, job_id: str, run_after: Any, error: str | None = None
+    ) -> None:
+        await self._call(self._inner.reschedule_job, job_id, run_after, error)
+
+    async def job_stats(self) -> dict[str, int]:
+        return await self._call(self._inner.job_stats)
+
+    async def list_due_review_learners(self, now: Any, limit: int = 50) -> list[str]:
+        return await self._call(self._inner.list_due_review_learners, now, limit)
+
+    # ── Agent 状态 / 对话 ──
+    async def save_agent_states(
+        self, learner_id: str, states: dict[str, dict], last_event_at: Any = None
+    ) -> None:
+        if not states:
+            return
+        await self._call(
+            self._inner.save_agent_states, learner_id, states, last_event_at
+        )
+
+    async def load_agent_states(self, learner_id: str) -> dict[str, dict]:
+        return await self._call(self._inner.load_agent_states, learner_id)
+
+    async def append_conversation(
+        self,
+        learner_id: str,
+        role: str,
+        content: str,
+        correlation_id: str | None = None,
+        created_at: Any = None,
+    ) -> None:
+        await self._call(
+            self._inner.append_conversation,
+            learner_id,
+            role,
+            content,
+            correlation_id,
+            created_at,
+        )
+
+    async def list_conversations(self, learner_id: str, limit: int = 20) -> list[dict]:
+        return await self._call(self._inner.list_conversations, learner_id, limit)
+
+    # ── 人在环：复核任务 ──
+    async def create_review_task(self, task: ReviewTask) -> None:
+        await self._call(self._inner.create_review_task, task)
+
+    async def get_review_task(self, task_id: str) -> ReviewTask | None:
+        return await self._call(self._inner.get_review_task, task_id)
+
+    async def list_review_tasks(
+        self,
+        status: str | None = "pending",
+        limit: int = 50,
+        learner_ids: list[str] | None = None,
+    ) -> list[ReviewTask]:
+        return await self._call(
+            self._inner.list_review_tasks, status, limit, learner_ids
+        )
+
+    async def decide_review_task(
+        self,
+        task_id: str,
+        *,
+        status: str,
+        decision: str,
+        final_content: str | None,
+        decided_by: str | None,
+    ) -> bool:
+        return await self._call(
+            self._inner.decide_review_task,
+            task_id,
+            status=status,
+            decision=decision,
+            final_content=final_content,
+            decided_by=decided_by,
+        )
+
+    async def count_review_tasks(self, status: str = "pending") -> int:
+        return await self._call(self._inner.count_review_tasks, status)
 
     async def create_organization(self, name: str, slug: str) -> Organization:
         return await self._call(self._inner.create_organization, name, slug)

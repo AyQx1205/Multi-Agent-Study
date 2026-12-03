@@ -116,7 +116,7 @@ jobs:
         run: |
           set -euo pipefail
           docker compose exec -T db psql -U multi_agent -d multi_agent -tAc \
-            "select version_num from alembic_version" | grep -qx "0004_learners_created_at_default"
+            "select version_num from alembic_version" | grep -qx "0007_review_tasks"
       - name: Dump container logs
         if: failure()
         run: docker compose logs --no-color --tail 200

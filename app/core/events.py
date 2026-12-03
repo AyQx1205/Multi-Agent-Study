@@ -52,6 +52,13 @@ class EventType(str, Enum):
     ENCOURAGEMENT = "engagement.encouragement"
     PACE_ADJUSTMENT = "engagement.pace_adjustment"
 
+    # 工具调用（function calling）审计
+    TOOL_INVOKED = "tool.invoked"
+
+    # 人在环（human-in-the-loop）复核
+    REVIEW_REQUESTED = "review.requested"
+    REVIEW_DECIDED = "review.decided"
+
 class Event(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
     type: EventType = Field(description="事件类型")

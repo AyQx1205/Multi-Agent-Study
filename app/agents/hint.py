@@ -81,6 +81,20 @@ class HintAgent(BaseAgent):
             return SCAFFOLDING
         return TARGETED
 
+    def export_state(self, learner_id: str) -> dict[str, Any]:
+        prefix = f"{learner_id}:"
+        return {
+            "hints": {
+                key[len(prefix):]: count
+                for key, count in self._hint_history.items()
+                if key.startswith(prefix)
+            }
+        }
+
+    def import_state(self, learner_id: str, payload: dict[str, Any]) -> None:
+        for knowledge_id, count in (payload or {}).get("hints", {}).items():
+            self._hint_history[f"{learner_id}:{knowledge_id}"] = int(count)
+
     async def _provide_hint(self, event: Event) -> None:
         learner_id = event.learner_id
         knowledge_id = event.data.get("knowledge_id", "")

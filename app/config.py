@@ -113,6 +113,35 @@ class Settings:
     events_retention_days: int = 0
     attempts_retention_days: int = 0
 
+    # 后台任务（事务性 outbox + worker）
+    jobs_enabled: bool = True
+    job_worker_interval_seconds: int = 2
+    job_batch_size: int = 10
+    job_max_attempts: int = 3
+    job_retry_backoff_seconds: float = 5.0
+    job_stale_after_seconds: int = 600
+    # 每轮维护最多为多少个学习者投递「到期复习」提醒
+    due_review_batch: int = 50
+
+    # 喂给 Tutor 的对话上下文条数（学生+老师各算一条）；0 表示不带历史
+    conversation_context_messages: int = 6
+
+    # 是否允许 Tutor 使用 function calling（查前置/找相关题/查掌握度）
+    llm_tools_enabled: bool = True
+
+    # RAG：学生提问时检索题库/知识点作为参考（BM25 + 字符 bigram）
+    rag_enabled: bool = True
+    rag_top_k: int = 3
+    rag_min_score: float = 0.5
+
+    # 多阶段工作流（LangGraph）与人在环
+    langgraph_enabled: bool = True
+    # 疑似泄题/多问的回答交给老师复核（关闭则直接走安全模板）
+    human_review_enabled: bool = True
+    # checkpointer: memory（进程内）| postgres（跨重启/多实例可恢复）
+    langgraph_checkpointer: str = "memory"
+    langgraph_checkpointer_dsn: str = ""
+
     @classmethod
     def from_env(cls) -> Settings:
         return cls(
@@ -168,6 +197,22 @@ class Settings:
             maintenance_interval_seconds=_env_int("MAINTENANCE_INTERVAL_SECONDS", 300),
             events_retention_days=_env_int("EVENTS_RETENTION_DAYS", 0),
             attempts_retention_days=_env_int("ATTEMPTS_RETENTION_DAYS", 0),
+            jobs_enabled=_env_bool("JOBS_ENABLED", True),
+            job_worker_interval_seconds=_env_int("JOB_WORKER_INTERVAL_SECONDS", 2),
+            job_batch_size=_env_int("JOB_BATCH_SIZE", 10),
+            job_max_attempts=_env_int("JOB_MAX_ATTEMPTS", 3),
+            job_retry_backoff_seconds=_env_float("JOB_RETRY_BACKOFF_SECONDS", 5.0),
+            job_stale_after_seconds=_env_int("JOB_STALE_AFTER_SECONDS", 600),
+            due_review_batch=_env_int("DUE_REVIEW_BATCH", 50),
+            conversation_context_messages=_env_int("CONVERSATION_CONTEXT_MESSAGES", 6),
+            llm_tools_enabled=_env_bool("LLM_TOOLS_ENABLED", True),
+            rag_enabled=_env_bool("RAG_ENABLED", True),
+            rag_top_k=_env_int("RAG_TOP_K", 3),
+            rag_min_score=_env_float("RAG_MIN_SCORE", 0.5),
+            langgraph_enabled=_env_bool("LANGGRAPH_ENABLED", True),
+            human_review_enabled=_env_bool("HUMAN_REVIEW_ENABLED", True),
+            langgraph_checkpointer=os.getenv("LANGGRAPH_CHECKPOINTER", "memory"),
+            langgraph_checkpointer_dsn=os.getenv("LANGGRAPH_CHECKPOINTER_DSN", ""),
         )
 
 

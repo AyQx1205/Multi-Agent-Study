@@ -31,6 +31,17 @@ asyncpg==0.32.0
 alembic==1.18.4
 python-dotenv==1.2.4
 
+# ── 多阶段工作流 / 人在环（LangGraph）──────────────────────────
+langgraph==1.2.25
+langgraph-checkpoint==4.3.2
+langgraph-prebuilt==1.1.3
+langgraph-sdk==0.4.14
+langchain-core==1.8.5
+langsmith==0.16.4
+langgraph-checkpoint-postgres==3.2.1
+psycopg==3.3.9
+psycopg-pool==3.3.3
+
 # ── 测试栈（CI 红的那次就是漂在 pytest 上）────────────────────
 pytest==9.1.1
 pytest-asyncio==1.4.0
