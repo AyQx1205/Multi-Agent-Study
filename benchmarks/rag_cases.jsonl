@@ -1,0 +1,35 @@
+# RAG 检索评测：query 用自然语言，不直接含知识点名（否则 recall 虚高）
+{"id": "rag-1", "query": "负数的绝对值怎么算", "expected": "opposite_absolute"}
+{"id": "rag-2", "query": "数轴上一个点到原点的距离", "expected": "number_line"}
+{"id": "rag-3", "query": "两个负数相加怎么算", "expected": "rational_add_sub"}
+{"id": "rag-4", "query": "除以一个分数等于乘它的倒数", "expected": "rational_mul_div"}
+{"id": "rag-5", "query": "10 的 3 次方是多少", "expected": "power"}
+{"id": "rag-6", "query": "很大的数字怎么写成 a 乘 10 的 n 次方", "expected": "scientific_notation"}
+{"id": "rag-7", "query": "合并同类项", "expected": "algebraic_add_sub"}
+{"id": "rag-8", "query": "解方程移项要变号", "expected": "linear_eq"}
+{"id": "rag-9", "query": "列方程解决实际问题", "expected": "linear_eq_app"}
+{"id": "rag-10", "query": "两点确定一条直线", "expected": "lines_rays_segments"}
+{"id": "rag-11", "query": "两条直线相交对顶角相等", "expected": "intersecting_lines"}
+{"id": "rag-12", "query": "同位角和内错角", "expected": "parallel_lines"}
+{"id": "rag-13", "query": "开平方", "expected": "square_root"}
+{"id": "rag-14", "query": "立方根", "expected": "cube_root"}
+{"id": "rag-15", "query": "平面直角坐标系里怎么表示点", "expected": "coordinate_system"}
+{"id": "rag-16", "query": "消元法解方程组", "expected": "linear_system"}
+{"id": "rag-17", "query": "解不等式组取交集", "expected": "inequality"}
+{"id": "rag-18", "query": "画频数分布直方图", "expected": "histogram"}
+{"id": "rag-19", "query": "三角形内角和是多少度", "expected": "triangle"}
+{"id": "rag-20", "query": "两个三角形全等的判定", "expected": "congruent_triangle"}
+{"id": "rag-21", "query": "等腰三角形三线合一", "expected": "isosceles_triangle"}
+{"id": "rag-22", "query": "直角三角形三边的关系", "expected": "pythagorean"}
+{"id": "rag-23", "query": "平行四边形对角线互相平分", "expected": "parallelogram"}
+{"id": "rag-24", "query": "正比例函数和一次函数的区别", "expected": "proportional_function"}
+{"id": "rag-25", "query": "平方差公式", "expected": "multiplication_formula"}
+{"id": "rag-26", "query": "提公因式法分解因式", "expected": "factorization"}
+{"id": "rag-27", "query": "分式有意义的条件", "expected": "fraction_expr"}
+{"id": "rag-28", "query": "中位数和众数怎么求", "expected": "data_analysis"}
+{"id": "rag-29", "query": "抛硬币的概率", "expected": "probability_basic"}
+{"id": "rag-30", "query": "二次函数的顶点式", "expected": "quadratic_function_props"}
+{"id": "rag-31", "query": "圆周角定理", "expected": "circle_angle"}
+{"id": "rag-32", "query": "相似三角形对应边成比例", "expected": "similar_triangle"}
+{"id": "rag-33", "query": "正弦余弦正切", "expected": "trig_basic"}
+{"id": "rag-34", "query": "反比例函数的图像", "expected": "inverse_function"}

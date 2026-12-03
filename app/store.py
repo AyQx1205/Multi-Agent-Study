@@ -16,6 +16,7 @@ import sqlite3
 import uuid
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 from app.core.accounts import AuditLogEntry, Classroom, Organization, Role, SessionRecord, User
 from app.core.content import Attempt, Question, QuestionType
@@ -1107,6 +1108,58 @@ class SqliteStore:
                 (cutoff,),
             )
         return cursor.rowcount
+
+    def review_stats(self) -> dict[str, Any]:
+        """复核运行情况：各状态计数、决策分布、人工处理时延、拦截率。"""
+        rows = self.conn.execute(
+            "SELECT status, COUNT(*) AS n FROM review_tasks GROUP BY status"
+        ).fetchall()
+        by_status = {row["status"]: int(row["n"]) for row in rows}
+        total = sum(by_status.values())
+
+        decided_rows = self.conn.execute(
+            "SELECT created_at, decided_at FROM review_tasks WHERE decided_at IS NOT NULL"
+        ).fetchall()
+        latencies: list[float] = []
+        for row in decided_rows:
+            created = parse_iso_utc(row["created_at"])
+            decided_at = parse_iso_utc(row["decided_at"])
+            if created and decided_at:
+                latencies.append(max(0.0, (decided_at - created).total_seconds()))
+        latencies.sort()
+
+        decided = len(latencies) or sum(
+            by_status.get(status, 0)
+            for status in ("approved", "edited", "rejected", "timeout")
+        )
+        student_turns = int(
+            self.conn.execute(
+                "SELECT COUNT(*) AS n FROM conversations WHERE role='student'"
+            ).fetchone()["n"]
+        )
+
+        def share(status: str) -> float:
+            return round(by_status.get(status, 0) / decided, 4) if decided else 0.0
+
+        return {
+            "total": total,
+            "pending": by_status.get("pending", 0),
+            "by_status": by_status,
+            "decided": decided,
+            "approval_rate": share("approved"),
+            "edit_rate": share("edited"),
+            "reject_rate": share("rejected"),
+            "timeout_rate": share("timeout"),
+            "student_turns": student_turns,
+            # 需要人工介入的比例：复核任务数 / 学生提问数
+            "intercept_rate": round(total / student_turns, 4) if student_turns else 0.0,
+            "avg_decision_seconds": (
+                round(sum(latencies) / len(latencies), 1) if latencies else None
+            ),
+            "median_decision_seconds": (
+                round(latencies[len(latencies) // 2], 1) if latencies else None
+            ),
+        }
 
     # ── WebSocket 一次性 ticket ──
     def create_ws_ticket(

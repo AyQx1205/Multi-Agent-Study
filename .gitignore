@@ -10,3 +10,5 @@ __pycache__/
 .tmp/
 .coverage
 htmlcov/
+# 评测生成的报告（用例集本身要进版本库，报告不用）
+benchmarks/reports/

@@ -420,3 +420,48 @@ async def test_checkpoint_is_cleaned_up_after_decision() -> None:
     finally:
         await adapter.close()
         path.unlink(missing_ok=True)
+
+
+# ── C3：人在环运行报表 ───────────────────────────────────────────────────
+
+
+def test_hitl_report_endpoint(client, student, admin) -> None:
+    from app.llm.client import MockLLM
+
+    orch = client.app.state.orchestrator
+    original = orch.tutor._llm
+    orch.tutor._llm = MockLLM(final_text=LEAKY)
+    try:
+        # 两次可疑提问：一条由管理员通过，一条留作 pending
+        for index in range(2):
+            asked = student["client"].post(
+                "/question",
+                headers=student["headers"],
+                json={"knowledge_id": "linear_eq", "question": f"答案是多少？{index}"},
+            )
+            assert asked.status_code == 200, asked.text
+
+        pending = admin["client"].get("/reviews", headers=admin["headers"]).json()
+        assert len(pending["items"]) == 2
+        decided = admin["client"].post(
+            f"/reviews/{pending['items'][0]['id']}/decide",
+            headers=admin["headers"],
+            json={"decision": "approve"},
+        )
+        assert decided.status_code == 200, decided.text
+
+        report = admin["client"].get("/reports/hitl", headers=admin["headers"])
+        assert report.status_code == 200, report.text
+        body = report.json()
+        assert body["total"] >= 2
+        assert body["pending"] >= 1
+        assert body["decided"] >= 1
+        assert body["approval_rate"] > 0
+        assert body["student_turns"] >= 2
+        assert body["intercept_rate"] > 0
+        assert body["avg_decision_seconds"] is not None
+
+        forbidden = student["client"].get("/reports/hitl", headers=student["headers"])
+        assert forbidden.status_code == 403
+    finally:
+        orch.tutor._llm = original

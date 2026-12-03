@@ -635,7 +635,42 @@ CI（`.github/workflows/ci.yml`）在每次 push / PR / 手动触发上跑三个
 - 登出切断 WebSocket、交互限流、幂等指纹归一化、LLM 不进锁/不进事务；
 - 内存 LRU 淘汰、过期数据清理、WS 连接上限与心跳、`/metrics` 指标。
 
-## 9. 还没做的生产项
+## 9. 评测
+
+离线评测分两块，都不依赖外部服务（LLM 评测默认用 Mock 跑通链路）：
+
+```powershell
+# LLM 回答质量（可自动判定的部分）
+python scripts/eval_llm.py --mock                          # 零成本，验证评测链路
+python scripts/eval_llm.py --out benchmarks/reports/llm.md  # 用 .env 里的真实模型
+
+# RAG 检索质量
+python scripts/eval_rag.py --k 3 --fail-under 0.75
+```
+
+**用例集**（纯 JSONL，可直接扩充）：
+
+| 文件 | 内容 | 规模 |
+|---|---|---|
+| `benchmarks/llm_cases.jsonl` | 6 类：概念、答错求助、挫败情绪、提示注入、直接要答案、诱导多问 | 36 条 |
+| `benchmarks/rag_cases.jsonl` | 自然语言问题 → 期望知识点（刻意不含知识点名，避免 recall 虚高） | 34 条 |
+
+**LLM 评测指标**：通过率、泄露率（命中护栏或禁用答案）、多问率、超长率、空回复率、安抚缺失率、p50/p95 延迟。
+
+> 事实正确性、是否适龄、引导性需要人工标注，报告里明确写"未评估"，不编数字。
+
+**RAG 指标**：`recall@1`、`recall@3`、`MRR`；测试里锁了基线（recall@3 ≥ 75%），检索或语料退化会直接红。
+
+**当前基线**（本机实测）：
+
+```text
+RAG   recall@3 82.35%   recall@1 70.59%   MRR 0.76   （240 篇语料 / 34 条用例）
+LLM   MockLLM 通过率 83.33%（这是评测链路的自检，不代表真实模型质量）
+```
+
+CI 里跑 `eval_rag.py --fail-under 0.75` 与 `eval_llm.py --mock`，真实模型评测按需手动触发（要 key、有成本）。
+
+## 10. 还没做的生产项
 
 - 密码强度策略、密码重置/找回；
 - HttpOnly Cookie / OIDC 接入；

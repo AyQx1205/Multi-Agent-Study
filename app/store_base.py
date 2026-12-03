@@ -116,6 +116,8 @@ class Store(Protocol):
 
     async def purge_jobs(self, before: Any) -> int: ...
 
+    async def review_stats(self) -> dict[str, Any]: ...
+
     async def enqueue_jobs(self, jobs: list[JobRecord]) -> int: ...
 
     async def claim_jobs(
@@ -480,6 +482,9 @@ class SqliteStoreAdapter:
 
     async def purge_jobs(self, before: Any) -> int:
         return await self._call(self._inner.purge_jobs, before)
+
+    async def review_stats(self) -> dict[str, Any]:
+        return await self._call(self._inner.review_stats)
 
     async def create_organization(self, name: str, slug: str) -> Organization:
         return await self._call(self._inner.create_organization, name, slug)

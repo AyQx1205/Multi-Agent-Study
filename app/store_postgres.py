@@ -1026,6 +1026,56 @@ class PostgresStore:
             )
         return _rowcount(status)
 
+    async def review_stats(self) -> dict[str, Any]:
+        """复核运行情况：各状态计数、决策分布、人工处理时延、拦截率。"""
+        async with self.pool.acquire() as conn:
+            rows = await conn.fetch(
+                "SELECT status, COUNT(*) AS n FROM review_tasks GROUP BY status"
+            )
+            latencies = await conn.fetch(
+                """
+                SELECT EXTRACT(EPOCH FROM (decided_at - created_at)) AS seconds
+                FROM review_tasks
+                WHERE decided_at IS NOT NULL
+                """
+            )
+            student_turns = int(
+                await conn.fetchval(
+                    "SELECT COUNT(*) FROM conversations WHERE role='student'"
+                )
+                or 0
+            )
+
+        by_status = {row["status"]: int(row["n"]) for row in rows}
+        total = sum(by_status.values())
+        values = sorted(float(row["seconds"] or 0.0) for row in latencies)
+        decided = len(values) or sum(
+            by_status.get(status, 0)
+            for status in ("approved", "edited", "rejected", "timeout")
+        )
+
+        def share(status: str) -> float:
+            return round(by_status.get(status, 0) / decided, 4) if decided else 0.0
+
+        return {
+            "total": total,
+            "pending": by_status.get("pending", 0),
+            "by_status": by_status,
+            "decided": decided,
+            "approval_rate": share("approved"),
+            "edit_rate": share("edited"),
+            "reject_rate": share("rejected"),
+            "timeout_rate": share("timeout"),
+            "student_turns": student_turns,
+            "intercept_rate": round(total / student_turns, 4) if student_turns else 0.0,
+            "avg_decision_seconds": (
+                round(sum(values) / len(values), 1) if values else None
+            ),
+            "median_decision_seconds": (
+                round(values[len(values) // 2], 1) if values else None
+            ),
+        }
+
     # ── 组织 / 用户 / 班级 / 会话 ──
     @staticmethod
     def _organization_from_row(row: Any) -> Organization:

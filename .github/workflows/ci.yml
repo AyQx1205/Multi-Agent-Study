@@ -90,6 +90,35 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
+  eval:
+    name: offline eval (rag + llm harness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+            constraints.txt
+      - name: Install deps
+        run: pip install -r requirements-dev.txt -c constraints.txt
+      - name: RAG 检索基线（recall@3 ≥ 75%）
+        run: python scripts/eval_rag.py --k 3 --fail-under 0.75
+      - name: LLM 评测链路自检（Mock，零成本）
+        run: python scripts/eval_llm.py --mock --fail-under-pass 0.7 --out reports/llm-mock.md
+      - name: Upload eval report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-report
+          path: reports/
+          retention-days: 7
+          if-no-files-found: ignore
+
   docker:
     name: docker build & smoke
     runs-on: ubuntu-latest

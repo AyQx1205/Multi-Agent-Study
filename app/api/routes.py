@@ -425,6 +425,20 @@ async def decide_review(
     return result
 
 
+@router.get("/reports/hitl")
+async def hitl_report(
+    request: Request,
+    principal: Principal = Depends(require_roles(Role.ADMIN, Role.TEACHER)),
+) -> dict[str, Any]:
+    """人在环运行情况：待处理/各决策占比、人工处理时延、拦截率。"""
+    orch = request.app.state.orchestrator
+    if orch.store is None:
+        raise HTTPException(status_code=503, detail="storage unavailable")
+    learner_ids = await _reviewer_learner_ids(request, principal)
+    stats = await orch.store.review_stats()
+    return {"scope_learners": len(learner_ids), **stats}
+
+
 @router.get("/knowledge-graph")
 async def get_knowledge_graph(
     request: Request,
