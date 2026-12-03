@@ -1014,6 +1014,18 @@ class PostgresStore:
                 or 0
             )
 
+    async def purge_jobs(self, before: datetime) -> int:
+        """只删已经结束（done/dead）且足够老的任务，pending/running 一律不动。"""
+        async with self.pool.acquire() as conn:
+            status = await conn.execute(
+                """
+                DELETE FROM jobs
+                WHERE status IN ('done', 'dead') AND updated_at < $1
+                """,
+                _utc(before),
+            )
+        return _rowcount(status)
+
     # ── 组织 / 用户 / 班级 / 会话 ──
     @staticmethod
     def _organization_from_row(row: Any) -> Organization:

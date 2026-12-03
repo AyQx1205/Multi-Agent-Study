@@ -144,3 +144,17 @@ class QAWorkflow:
         except Exception:  # pragma: no cover - checkpointer 内部异常
             return False
         return bool(getattr(snapshot, "values", None))
+
+    async def cleanup(self, thread_id: str) -> None:
+        """流程结束后回收该 thread 的 checkpoint。
+
+        `InMemorySaver` 不删就永远占着内存；换成 Postgres 时这样也能及时清理
+        （checkpoint 只对"挂起中"的流程有意义）。
+        """
+        deleter = getattr(self._checkpointer, "adelete_thread", None)
+        if deleter is None:
+            return
+        try:
+            await deleter(thread_id)
+        except Exception:  # pragma: no cover - 不同版本 saver 的差异
+            logger.debug("delete checkpoint failed for %s", thread_id, exc_info=True)

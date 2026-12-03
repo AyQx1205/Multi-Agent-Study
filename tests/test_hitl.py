@@ -297,3 +297,126 @@ def test_teacher_can_list_and_decide_via_api(client, student, admin) -> None:
         assert again.status_code == 409
     finally:
         orch.tutor._llm = original
+
+
+# ── A1：复核超时兜底 ─────────────────────────────────────────────────────
+
+
+async def test_review_timeout_job_is_enqueued_and_processed() -> None:
+    """创建复核任务时排一个超时任务；到点由 worker 兜底按「打回」处理。"""
+    from datetime import UTC, datetime, timedelta
+
+    from app.core.jobs import KIND_REVIEW_TIMEOUT
+    from app.jobs import JobRunner
+
+    orch, adapter, path = await _orchestrator(LEAKY)
+    try:
+        await orch.ask_question("s1", "linear_eq", "答案是多少？")
+        task = (await adapter.list_review_tasks("pending"))[0]
+
+        rows = adapter._inner.conn.execute(
+            "SELECT kind, dedupe_key FROM jobs WHERE status='pending'"
+        ).fetchall()
+        timeout_rows = [row for row in rows if row["kind"] == KIND_REVIEW_TIMEOUT]
+        assert timeout_rows, "应排一个复核超时任务"
+        assert timeout_rows[0]["dedupe_key"] == f"review-timeout:{task.id}"
+
+        # 把 worker 的时钟拨到超时之后，让它认领并执行这条任务
+        future = datetime.now(UTC) + timedelta(minutes=35)
+        runner = JobRunner(adapter, orch.job_handlers(), clock=lambda: future)
+        assert await runner.run_once() >= 1
+
+        expired = await adapter.get_review_task(task.id)
+        assert expired.status == "timeout"
+        assert expired.final_content and "答案是" not in expired.final_content
+    finally:
+        await adapter.close()
+        path.unlink(missing_ok=True)
+
+
+async def test_expired_review_falls_back_to_template() -> None:
+    """老师一直不处理：超时任务按「打回」下发安全模板。"""
+    orch, adapter, path = await _orchestrator(LEAKY)
+    try:
+        await orch.ask_question("s1", "linear_eq", "答案是多少？")
+        task = (await adapter.list_review_tasks("pending"))[0]
+
+        await orch.expire_review({"review_id": task.id})
+
+        stored = await adapter.get_review_task(task.id)
+        assert stored.status == "timeout"
+        assert stored.final_content and "答案是" not in stored.final_content
+
+        events = await adapter.get_events("s1")
+        delivered = [
+            event
+            for event in events
+            if event.type is EventType.TEACHING_RESPONSE
+            and event.data.get("delivered_after_review")
+        ]
+        assert delivered
+    finally:
+        await adapter.close()
+        path.unlink(missing_ok=True)
+
+
+async def test_expire_is_noop_after_teacher_decided() -> None:
+    orch, adapter, path = await _orchestrator(LEAKY)
+    try:
+        await orch.ask_question("s1", "linear_eq", "答案是多少？")
+        task = (await adapter.list_review_tasks("pending"))[0]
+        await orch.decide_review(task.id, decision="approve", reviewer_id="t1")
+
+        await orch.expire_review({"review_id": task.id})
+        assert (await adapter.get_review_task(task.id)).status == "approved"
+    finally:
+        await adapter.close()
+        path.unlink(missing_ok=True)
+
+
+# ── A2：复核结果主动推 WebSocket ─────────────────────────────────────────
+
+
+async def test_decide_pushes_to_websocket(monkeypatch) -> None:
+    from app import orchestrator as orchestrator_module
+
+    sent: list[tuple[str, dict]] = []
+
+    async def fake_send(learner_id: str, payload: dict) -> None:
+        sent.append((learner_id, payload))
+
+    monkeypatch.setattr(orchestrator_module.manager, "send", fake_send)
+
+    orch, adapter, path = await _orchestrator(LEAKY)
+    try:
+        await orch.ask_question("s1", "linear_eq", "答案是多少？")
+        task = (await adapter.list_review_tasks("pending"))[0]
+        await orch.decide_review(task.id, decision="approve", reviewer_id="t1")
+
+        assert sent, "有在线连接时应即时推送复核结果"
+        learner_id, payload = sent[-1]
+        assert learner_id == "s1"
+        assert payload["event_type"] == "review.decided"
+        assert payload["review_id"] == task.id
+        assert payload["response"] == LEAKY
+    finally:
+        await adapter.close()
+        path.unlink(missing_ok=True)
+
+
+# ── A4：复核结束后回收 checkpoint ────────────────────────────────────────
+
+
+async def test_checkpoint_is_cleaned_up_after_decision() -> None:
+    orch, adapter, path = await _orchestrator(LEAKY)
+    try:
+        await orch.ask_question("s1", "linear_eq", "答案是多少？")
+        task = (await adapter.list_review_tasks("pending"))[0]
+        assert orch.qa is not None
+        assert orch.qa.has_checkpoint(task.run_id) is True
+
+        await orch.decide_review(task.id, decision="approve", reviewer_id="t1")
+        assert orch.qa.has_checkpoint(task.run_id) is False
+    finally:
+        await adapter.close()
+        path.unlink(missing_ok=True)

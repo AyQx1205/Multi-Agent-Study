@@ -62,3 +62,4 @@ class JobRecord:
 # 任务类型常量：字符串集中定义，避免 handler 注册和入队两边写错
 KIND_LLM_ENRICHMENT = "llm_enrichment"
 KIND_DUE_REVIEW = "due_review_notification"
+KIND_REVIEW_TIMEOUT = "review_timeout"

@@ -122,6 +122,10 @@ class Settings:
     job_stale_after_seconds: int = 600
     # 每轮维护最多为多少个学习者投递「到期复习」提醒
     due_review_batch: int = 50
+    # done/dead 任务保留天数；超过后由维护任务清理
+    job_retention_days: int = 7
+    # 复核任务超时（分钟）；超时未处理按「打回」下发安全模板。0 表示不超时
+    review_timeout_minutes: int = 30
 
     # 喂给 Tutor 的对话上下文条数（学生+老师各算一条）；0 表示不带历史
     conversation_context_messages: int = 6
@@ -204,6 +208,8 @@ class Settings:
             job_retry_backoff_seconds=_env_float("JOB_RETRY_BACKOFF_SECONDS", 5.0),
             job_stale_after_seconds=_env_int("JOB_STALE_AFTER_SECONDS", 600),
             due_review_batch=_env_int("DUE_REVIEW_BATCH", 50),
+            job_retention_days=_env_int("JOB_RETENTION_DAYS", 7),
+            review_timeout_minutes=_env_int("REVIEW_TIMEOUT_MINUTES", 30),
             conversation_context_messages=_env_int("CONVERSATION_CONTEXT_MESSAGES", 6),
             llm_tools_enabled=_env_bool("LLM_TOOLS_ENABLED", True),
             rag_enabled=_env_bool("RAG_ENABLED", True),

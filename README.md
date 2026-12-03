@@ -453,7 +453,9 @@ alembic upgrade head
 - **重试**：失败按 `JOB_RETRY_BACKOFF_SECONDS × 2^(n-1)` 退避；`attempts` 超过 `JOB_MAX_ATTEMPTS` 进 `dead`（死信）
 - **崩溃自愈**：worker 挂掉后 `running` 任务在 `JOB_STALE_AFTER_SECONDS` 后被重新抢占；重试已耗尽的直接进死信
 - **去重**：`dedupe_key` 唯一索引 —— 同一天同一学习者的复习提醒不会重复入队
-- **任务类型**：`llm_enrichment`（提交后补 LLM 讲解，`TUTOR_LLM_FOR_ANSWERS=true` 时启用）、`due_review_notification`（到期复习提醒，由维护循环扫描入队）
+- **任务类型**：`llm_enrichment`（提交后补 LLM 讲解，`TUTOR_LLM_FOR_ANSWERS=true` 时启用）、`due_review_notification`（到期复习提醒，由维护循环扫描入队）、`review_timeout`（复核超时兜底）
+- **幂等**：`llm_enrichment` 执行前会检查该 `correlation_id` 是否已有讲解事件，重试不会给学生发两条重复回答
+- **清理**：`done`/`dead` 且超过 `JOB_RETENTION_DAYS`（默认 7 天）的任务由维护循环删除；`pending`/`running` 一律不动
 
 ```dotenv
 JOBS_ENABLED=true
@@ -462,6 +464,8 @@ JOB_BATCH_SIZE=10
 JOB_MAX_ATTEMPTS=3
 JOB_RETRY_BACKOFF_SECONDS=5
 JOB_STALE_AFTER_SECONDS=600
+# done/dead 任务的保留天数；超过由维护循环清理
+JOB_RETENTION_DAYS=7
 DUE_REVIEW_BATCH=50
 ```
 
@@ -493,13 +497,16 @@ START → draft → guard ─┬─ 通过 ────────────�
 ```
 
 - 老师只能看到**自己班学生**的复核任务，管理员限本组织；学生访问返回 403
-- 决策结果通过 `review.decided` + `teaching_response{delivered_after_review}` 推给学生
+- 决策结果通过 `review.decided` + `teaching_response{delivered_after_review}` 推给学生：**有在线 WebSocket 就即时推送**，断线时前端可用 `/events` 轮询兜底
+- **超时兜底**：创建复核任务时会排一个 `review_timeout` 任务（`REVIEW_TIMEOUT_MINUTES`，默认 30 分钟）；老师一直不处理则按「打回」下发安全模板，学生不会无限等待
 - **重启兜底**：图状态在进程内（`InMemorySaver`），但任务本身落在 `review_tasks`；进程重启后按落库草稿应用决策，不会丢单
+- 复核结束后会回收该 thread 的 checkpoint，避免长期运行内存增长
 - 重复决策返回 `409`
 
 ```dotenv
 LANGGRAPH_ENABLED=true     # 关闭则退回事件总线编排
 HUMAN_REVIEW_ENABLED=true  # 关闭则可疑回答直接走安全模板，不进人工队列
+REVIEW_TIMEOUT_MINUTES=30  # 复核超时；0 = 不超时
 # checkpointer：memory（进程内，默认）| postgres（跨重启/多实例可恢复）
 LANGGRAPH_CHECKPOINTER=memory
 # 留空则复用 DATABASE_URL

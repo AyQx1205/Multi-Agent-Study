@@ -5,8 +5,9 @@ import hashlib
 import logging
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from app.agents import AssessmentAgent, CurriculumAgent, EngagementAgent, HintAgent, TutorAgent
@@ -20,7 +21,12 @@ from app.core.errors import (
 )
 from app.core.events import Event, EventBus, EventType
 from app.core.grading import grade_answer, normalize_answer
-from app.core.jobs import KIND_DUE_REVIEW, KIND_LLM_ENRICHMENT, JobRecord
+from app.core.jobs import (
+    KIND_DUE_REVIEW,
+    KIND_LLM_ENRICHMENT,
+    KIND_REVIEW_TIMEOUT,
+    JobRecord,
+)
 from app.core.knowledge_graph import KnowledgeGraph, build_sample_math_graph
 from app.core.learner_model import LearnerModel
 from app.core.reviews import PENDING, ReviewTask
@@ -31,6 +37,7 @@ from app.llm.tools import ToolRuntime
 from app.metrics import metrics
 from app.orchestration.qa_workflow import REJECT_TEMPLATE, QAWorkflow
 from app.store_base import Store
+from app.ws_manager import manager
 
 logger = logging.getLogger(__name__)
 
@@ -481,6 +488,7 @@ class AgentOrchestrator:
         return {
             KIND_LLM_ENRICHMENT: self.run_llm_enrichment,
             KIND_DUE_REVIEW: self.notify_due_reviews,
+            KIND_REVIEW_TIMEOUT: self.expire_review,
         }
 
     async def run_llm_enrichment(self, payload: dict[str, Any]) -> None:
@@ -499,6 +507,12 @@ class AgentOrchestrator:
             # 学习者根本没有状态（例如被清理过），没有可讲解的内容，视为成功。
             return
 
+        # 幂等：如果这条链路已经补发过讲解（例如上次已经写库、但任务状态没更新），
+        # 直接返回，避免重试时给学生发两条重复回答。
+        if await self._already_enriched(learner_id, correlation_id):
+            logger.info("enrichment already delivered for %s, skip", correlation_id)
+            return
+
         state = model.peek_state(knowledge_id)
         mastery = state.mastery if state is not None else model.bkt.p_init
         level = state.level.value if state is not None else "not_started"
@@ -508,6 +522,21 @@ class AgentOrchestrator:
             level=level,
             mastery=mastery,
             correlation_id=correlation_id,
+        )
+
+    async def _already_enriched(self, learner_id: str, correlation_id: str) -> bool:
+        if self.store is None or not correlation_id:
+            return False
+        try:
+            events = await self.store.get_events(learner_id, limit=50)
+        except Exception:
+            logger.exception("check enrichment idempotency failed")
+            return False
+        return any(
+            event.type is EventType.TEACHING_RESPONSE
+            and event.correlation_id == correlation_id
+            and event.data.get("enriched")
+            for event in events
         )
 
     async def notify_due_reviews(self, payload: dict[str, Any]) -> None:
@@ -694,6 +723,22 @@ class AgentOrchestrator:
                 )
                 assert self.store is not None
                 await self.store.create_review_task(task)
+                # 超时兜底：老师一直不处理时，按「打回」下发安全模板，学生不会干等
+                if self.settings.jobs_enabled and self.settings.review_timeout_minutes > 0:
+                    timeout_at = utcnow() + timedelta(
+                        minutes=self.settings.review_timeout_minutes
+                    )
+                    await self.store.enqueue_jobs(
+                        [
+                            JobRecord.new(
+                                KIND_REVIEW_TIMEOUT,
+                                {"review_id": task.id},
+                                run_after=timeout_at,
+                                max_attempts=1,
+                                dedupe_key=f"review-timeout:{task.id}",
+                            )
+                        ]
+                    )
                 metrics.inc("reviews_requested_total")
                 await self._publish_and_collect(
                     Event(
@@ -825,6 +870,42 @@ class AgentOrchestrator:
             raise ReviewAlreadyDecidedError(task_id)
 
         verdict = decision if decision in {"approve", "edit", "reject"} else "reject"
+        return await self._finish_review(
+            task,
+            verdict=verdict,
+            content=content,
+            reviewer_id=reviewer_id,
+            status={"approve": "approved", "edit": "edited", "reject": "rejected"}[verdict],
+        )
+
+    async def expire_review(self, payload: dict[str, Any]) -> None:
+        """后台任务：复核超时。老师一直没处理时按「打回」下发安全模板。"""
+        if self.store is None:
+            return
+        task_id = str(payload.get("review_id") or "")
+        task = await self.store.get_review_task(task_id)
+        if task is None or not task.is_pending:
+            return
+        metrics.inc("reviews_timed_out_total")
+        await self._finish_review(
+            task,
+            verdict="reject",
+            content=None,
+            reviewer_id=None,
+            status="timeout",
+        )
+
+    async def _finish_review(
+        self,
+        task: ReviewTask,
+        *,
+        verdict: str,
+        content: str | None,
+        reviewer_id: str | None,
+        status: str,
+    ) -> dict[str, Any]:
+        """复核的收尾：恢复图（或兜底）、落库、发事件、推 WS、清 checkpoint。"""
+        assert self.store is not None
         payload = task.payload or {}
         final_text: str | None = None
 
@@ -845,29 +926,30 @@ class AgentOrchestrator:
             else:
                 final_text = content or draft
 
-        status = {"approve": "approved", "edit": "edited", "reject": "rejected"}[verdict]
         ok = await self.store.decide_review_task(
-            task_id,
+            task.id,
             status=status,
             decision=verdict,
             final_content=final_text,
             decided_by=reviewer_id,
         )
         if not ok:
-            raise ReviewAlreadyDecidedError(task_id)
+            raise ReviewAlreadyDecidedError(task.id)
 
         metrics.inc("reviews_decided_total", decision=verdict)
         cid = str(payload.get("correlation_id") or f"c-{uuid.uuid4().hex[:8]}")
+        citations = payload.get("citations") or []
 
         await self._publish_and_collect(
             Event(
                 type=EventType.REVIEW_DECIDED,
-                source="reviewer",
+                source="reviewer" if reviewer_id else "workflow",
                 learner_id=task.learner_id,
                 data={
-                    "review_id": task_id,
+                    "review_id": task.id,
                     "decision": verdict,
                     "decided_by": reviewer_id,
+                    "timed_out": status == "timeout",
                 },
                 correlation_id=cid,
             )
@@ -883,22 +965,41 @@ class AgentOrchestrator:
                     "teaching_style": "socratic",
                     "reviewed": True,
                     "delivered_after_review": True,
-                    "review_id": task_id,
-                    "citations": payload.get("citations") or [],
+                    "review_id": task.id,
+                    "citations": citations,
                 },
                 correlation_id=cid,
             )
         )
-        if self.store is not None:
-            try:
-                await self.store.append_conversation(
-                    task.learner_id, "tutor", final_text, cid
-                )
-            except Exception:
-                logger.exception("persist reviewed answer failed")
+
+        try:
+            await self.store.append_conversation(
+                task.learner_id, "tutor", final_text, cid
+            )
+        except Exception:
+            logger.exception("persist reviewed answer failed")
+
+        # 有在线连接就即时推送，不用等前端轮询
+        with suppress(Exception):
+            await manager.send(
+                task.learner_id,
+                {
+                    "event_type": "review.decided",
+                    "review_id": task.id,
+                    "decision": verdict,
+                    "timed_out": status == "timeout",
+                    "response": final_text,
+                    "citations": citations,
+                },
+            )
+
+        # 复核结束，图状态没用了，顺手回收（memory checkpointer 长跑必涨内存）
+        if self.qa is not None:
+            with suppress(Exception):
+                await self.qa.cleanup(task.run_id)
 
         return {
-            "review_id": task_id,
+            "review_id": task.id,
             "status": status,
             "decision": verdict,
             "final_content": final_text,

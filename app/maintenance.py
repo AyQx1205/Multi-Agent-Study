@@ -48,6 +48,15 @@ async def run_once(
             if count:
                 metrics.inc("purged_rows_total", value=count, kind=f"history_{kind}")
 
+    # 任务表清理：只删已结束（done/dead）且超过保留期的，pending/running 不动
+    if settings.job_retention_days > 0:
+        purged_jobs = await store.purge_jobs(  # type: ignore[attr-defined]
+            now - timedelta(days=settings.job_retention_days)
+        )
+        results["jobs"] = purged_jobs
+        if purged_jobs:
+            metrics.inc("purged_rows_total", value=purged_jobs, kind="jobs")
+
     # 到期复习提醒：扫到期项，把通知任务投进 outbox（按学习者 + 日期去重）
     if settings.jobs_enabled:
         due_learners = await store.list_due_review_learners(  # type: ignore[attr-defined]

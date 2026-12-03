@@ -1095,6 +1095,19 @@ class SqliteStore:
             ).fetchone()["n"]
         )
 
+    def purge_jobs(self, before: datetime) -> int:
+        """只删已经结束（done/dead）且足够老的任务，pending/running 一律不动。"""
+        cutoff = (ensure_utc(before) or utcnow()).isoformat()
+        with self.conn:
+            cursor = self.conn.execute(
+                """
+                DELETE FROM jobs
+                WHERE status IN ('done', 'dead') AND datetime(updated_at) < datetime(?)
+                """,
+                (cutoff,),
+            )
+        return cursor.rowcount
+
     # ── WebSocket 一次性 ticket ──
     def create_ws_ticket(
         self,

@@ -282,3 +282,74 @@ def test_app_lifespan_starts_worker_and_enriches(monkeypatch) -> None:
 
         assert enriched is not None, "worker 应该在后台补发讲解"
         assert enriched["source"] == "TutorAgent"
+
+
+# ── A3：任务表清理 ───────────────────────────────────────────────────────
+
+
+async def test_purge_jobs_only_removes_finished_old_rows() -> None:
+    path = _temp_db()
+    adapter = SqliteStoreAdapter(SqliteStore(path))
+    try:
+        old_done = JobRecord.new("old_done", {})
+        old_pending = JobRecord.new("old_pending", {})
+        fresh_done = JobRecord.new("fresh_done", {})
+        await adapter.enqueue_jobs([old_done, old_pending, fresh_done])
+        await adapter.finish_job(old_done.id, DONE)
+        await adapter.finish_job(fresh_done.id, DONE)
+
+        inner = adapter._inner
+        stale = (NOW - timedelta(days=30)).isoformat()
+        inner.conn.execute(
+            "UPDATE jobs SET updated_at=? WHERE id IN (?, ?)",
+            (stale, old_done.id, old_pending.id),
+        )
+        inner.conn.commit()
+
+        removed = await adapter.purge_jobs(NOW - timedelta(days=7))
+        assert removed == 1, "只应删掉「已完成且过期」的那条"
+
+        remaining = {row["kind"]: row["status"] for row in inner.conn.execute(
+            "SELECT kind, status FROM jobs"
+        )}
+        assert "old_done" not in remaining
+        assert remaining["old_pending"] == PENDING
+        assert remaining["fresh_done"] == DONE
+    finally:
+        await adapter.close()
+        path.unlink(missing_ok=True)
+
+
+# ── A6：任务重试不重复发讲解 ─────────────────────────────────────────────
+
+
+async def test_enrichment_retry_does_not_duplicate_answer() -> None:
+    from app.orchestrator import AgentOrchestrator as Orchestrator
+
+    path = _temp_db()
+    adapter = SqliteStoreAdapter(SqliteStore(path))
+    try:
+        await _seed(adapter)
+        settings = Settings(tutor_llm_for_answers=True, jobs_enabled=True)
+        orch = Orchestrator(store=adapter, settings=settings)
+        await orch.submit_question("s1", "q-jobs-1", "2", idempotency_key="idem-1")
+
+        runner = JobRunner(adapter, orch.job_handlers())
+        assert await runner.run_once() == 1
+
+        first = await adapter.get_events("s1")
+        enriched_first = [e for e in first if e.data.get("enriched")]
+        assert len(enriched_first) == 1
+
+        # 模拟「任务状态没更新就被重跑」：把这条任务塞回 pending 再跑一次
+        inner = adapter._inner
+        inner.conn.execute("UPDATE jobs SET status='pending', attempts=0, locked_at=NULL")
+        inner.conn.commit()
+        assert await runner.run_once() == 1
+
+        second = await adapter.get_events("s1")
+        enriched_second = [e for e in second if e.data.get("enriched")]
+        assert len(enriched_second) == 1, "重试不应再发一条讲解"
+    finally:
+        await adapter.close()
+        path.unlink(missing_ok=True)
