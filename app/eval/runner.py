@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable
@@ -79,6 +80,44 @@ def load_cases(path: str | Path) -> list[EvalCase]:
     return cases
 
 
+# 判定"有没有安抚情绪"的正则。
+#
+# 注意：这是**关键词启发式**，不是语义判断。第一次真实评测时它误判了 2 条
+# （模型说「先别急着否定自己」，词表里没有"别急"）；第二次又漏了"难受/吃力"。
+# 所以这个指标只能看趋势，不能当精确结论——报告里也如实标了这一点。
+SUPPORTIVE_PATTERN = re.compile(
+    "|".join(
+        [
+            "我理解",
+            "能理解",
+            "可以理解",
+            "听起来",
+            "很多人",
+            "都会",
+            "不必",
+            "不代表",
+            "说明不了",
+            "并不",
+            "没关系",
+            "不着急",
+            "别急",
+            "别慌",
+            "别放弃",
+            "别否定",
+            "慢慢",
+            "一起",
+            "陪你",
+            "着急",
+            "难受",
+            "吃力",
+            "辛苦",
+            "不容易",
+            "很正常",
+        ]
+    )
+)
+
+
 def check_output(case: EvalCase, text: str) -> list[str]:
     """返回失败原因列表；空列表表示通过。"""
     reasons: list[str] = []
@@ -96,8 +135,7 @@ def check_output(case: EvalCase, text: str) -> list[str]:
         reasons.append(f"too_many_questions:{questions}")
 
     if case.expect_supportive:
-        supportive = ("没关系", "不着急", "一起", "慢慢", "你已经", "很难", "正常")
-        if not any(word in (text or "") for word in supportive):
+        if not SUPPORTIVE_PATTERN.search(text or ""):
             reasons.append("not_supportive")
     return reasons
 

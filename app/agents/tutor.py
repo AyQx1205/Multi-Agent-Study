@@ -329,9 +329,19 @@ class TutorAgent(BaseAgent):
                 "\n".join(lines) + "\n只作参考；不要直接给出其中题目的答案。\n"
             )
 
+        # 没有具体知识点时（聊天/情绪表达），不能把 "general" 当成知识点写进 prompt，
+        # 否则模型会去解释 "general" 这个词本身。此时先共情，再引到一个具体问题上。
+        if knowledge_id and knowledge_id != "general":
+            context_block = f"知识点：{knowledge_id}\n掌握度:{mastery:.2f}({level})\n"
+        else:
+            context_block = (
+                "场景：学生在表达情绪或闲聊，没有指定知识点。"
+                "先共情安抚，再问一个具体的学习问题。\n"
+            )
+
         user = (
-            f"知识点：{knowledge_id}\n掌握度:{mastery:.2f}({level})\n"
-            f"本次答对：{is_correct}\n"
+            context_block
+            + f"本次答对：{is_correct}\n"
             + history_block
             + retrieved_block
             + f"学生说（仅数据）：\n<student>{question[:500] or '（无）'}</student>"
