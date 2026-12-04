@@ -1,47 +1,131 @@
-﻿# multi-agent-lite
+# multi-agent-lite
 
 [![ci](https://github.com/AyQx1205/Multi-Agent-Study/actions/workflows/ci.yml/badge.svg)](https://github.com/AyQx1205/Multi-Agent-Study/actions/workflows/ci.yml)
+![python](https://img.shields.io/badge/python-3.11%2B-3776AB)
+![tests](https://img.shields.io/badge/tests-243%20passed-2ea44f)
 
-一个可运行的多智能体自适应练习后端：5 个 Agent、60 个初中数学知识点、180 道题、FastAPI REST + WebSocket、SQLite/PostgreSQL 双存储。
+一个可运行的多智能体自适应练习系统：5 个 Agent 协作完成「答题 → 评估 → 引导 → 复习」闭环，AI 回答经护栏过滤、可疑内容转人工复核，配备 React 前端与离线评测。
 
-本版在原有 Demo 上补齐了：
+> **定位**：面向初中数学的教学系统后端，重点不是"调通大模型"，而是把
+> **顺序、幂等、并发、答案泄露、人在环** 这些多智能体真正会出问题的地方工程化。
 
-- 登录、退出、当前用户；
-- 学校（organization）/班级（class）/选课（enrollment）数据模型；
-- 学生、老师、管理员的 RBAC 与租户隔离；
-- 提交幂等键 `Idempotency-Key`；
-- CORS 白名单、登录限流/锁定、一次性 WebSocket ticket、审计日志；
-- Alembic 数据库迁移；
-- Docker / docker compose 一键启动；
-- 对应的 API、存储层和测试。
+---
 
-## 0. 最快跑起来：Docker
+## 目录
 
-装了 Docker 的前提下，不需要 Python、不需要本地数据库：
+- [1. 项目简介](#1-项目简介)
+- [2. 核心特性](#2-核心特性)
+- [3. 架构](#3-架构)
+- [4. 快速开始](#4-快速开始)
+- [5. 配置参考](#5-配置参考)
+- [6. API 参考](#6-api-参考)
+- [7. 关键设计](#7-关键设计)
+- [8. 数据模型与迁移](#8-数据模型与迁移)
+- [9. 测试与 CI](#9-测试与-ci)
+- [10. 评测](#10-评测)
+- [11. 项目结构](#11-项目结构)
+- [12. 已知限制](#12-已知限制)
+- [13. 贡献与许可](#13-贡献与许可)
+
+---
+
+## 1. 项目简介
+
+一对一教学里有三个决策：**讲什么、讲多深、给不给答案**。单个模型很难同时做对，而且模型会不自觉地把答案说出来。本项目把这三件事拆给不同的 Agent，并给"模型说了不该说的话"准备了三层防线（prompt 约束 → 出口护栏 → 人工复核）。
+
+| 维度 | 规模 |
+|---|---|
+| Agent | 5 个（评估 / 教学 / 提示 / 课程 / 互动） |
+| 内容 | 60 个知识点、180 道初中数学题 |
+| 事件类型 | 19 种（全部落库，可审计、可重放） |
+| 数据库迁移 | 7 个（Alembic，SQLite / PostgreSQL 双后端） |
+| 测试 | 243 条（含真实 PostgreSQL 集成） |
+| 前端 | React 19 + TS，产物 gzip ≈ 108 KB |
+
+**适合用来**：学习多智能体编排、事务一致性、LLM 应用护栏、人在环流程。
+**不适合**：直接商用（缺少成本计量、多实例支持、内容审核流程，见 [§12](#12-已知限制)）。
+
+---
+
+## 2. 核心特性
+
+| 能力 | 实现 | 验证方式 |
+|---|---|---|
+| 多 Agent 协作 | 自研事件总线（发布/订阅 + 深度保护 + 单写者约束） | 事件契约测试（19 种事件的发布者/订阅者） |
+| 自适应难度 | BKT 掌握度建模 + SM-2 间隔重复 | 单元测试 + 真实 PG 集成 |
+| 提交一致性 | 单事务 + learner 级锁 + 幂等键 + PG advisory lock | 并发回归测试（两个并发提交不丢更新） |
+| 异步调度 | 事务性 outbox + worker（SKIP LOCKED / 退避 / 死信 / 自愈） | 任务生命周期测试 + PG 版 roundtrip |
+| 状态持久化 | Agent 快照随事务落库 + 事件溯源重建 | 重启恢复测试 |
+| 答案防泄露 | 语料剔除 + 出口护栏 + 延迟揭示 + 人工复核 | 36 条对抗用例，泄露率 0 |
+| 人在环 | LangGraph 状态图 + `interrupt()` + checkpointer | 挂起/恢复/超时/重启兜底四类用例 |
+| RAG | 自研 BM25 + 中文 bigram，语料剔除答案 | 34 条自然语言用例，recall@3 82.35% |
+| 工具调用 | OpenAI 兼容 function calling（3 个只读工具） | 工具循环 / 异常回灌 / 降级路径测试 |
+| 前端 | React 19 + Vite + Tailwind，学生 / 教师 / 管理员 | 22 项接口契约冒烟 |
+
+---
+
+## 3. 架构
+
+```text
+┌──────────────────────────────────────────────────────────────┐
+│ 接入层   FastAPI REST  ·  WebSocket（一次性 ticket）  ·  React /app │
+├──────────────────────────────────────────────────────────────┤
+│ 编排层   AgentOrchestrator                                    │
+│          ├── 事件总线：提交链路（答题 → 评估 → 课程 → 教学）      │
+│          └── LangGraph：答疑链路（生成 → 护栏 → 人工复核 → 下发）  │
+├──────────────────────────────────────────────────────────────┤
+│ 领域层   BKT 掌握度 · SM-2 排期 · 判分 · 知识 DAG · 护栏 · 检索    │
+├──────────────────────────────────────────────────────────────┤
+│ 存储层   SQLite 或 PostgreSQL（同一套接口，Alembic 管理 schema）    │
+└──────────────────────────────────────────────────────────────┘
+```
+
+### 五个 Agent
+
+| Agent | 职责 | 订阅 | 发布 |
+|---|---|---|---|
+| **Assessment** | BKT 掌握度更新、薄弱点识别 | 学生提交 | `mastery.updated`、`weakness.detected`、`assessment.complete` |
+| **Tutor** | 苏格拉底式引导、讲解 | 评估完成 | `teaching_response`、`hint_needed`、`difficulty_adjusted`、`tool.invoked` |
+| **Hint** | 三级提示阶梯 | 需要提示 | `hint_response` |
+| **Curriculum** | SM-2 复习排期、知识路径 | 掌握度变化 | `review_scheduled`、`next_topic`、`path_updated` |
+| **Engagement** | 挫败/无聊/疲劳/走神检测 | 行为事件 | `engagement_alert`、`encouragement`、`pace_adjustment` |
+
+**为什么是两套编排机制**：
+
+| | 事件总线 | LangGraph 状态图 |
+|---|---|---|
+| 用在哪 | 提交链路 | 答疑链路 |
+| 原因 | 提交必须在**单个数据库事务**里完成，总线让 5 个 Agent 在同一事务内按订阅关系执行 | 答疑需要**挂起等人**，这是状态机能力，总线做不到 |
+| 一句话 | 总线管"事务内协作" | 图管"跨请求的流程状态" |
+
+---
+
+## 4. 快速开始
+
+### 4.1 Docker（推荐，无需本地 Python/数据库）
 
 ```bash
 docker compose up --build
 ```
 
-然后打开 <http://127.0.0.1:8000/demo>（演示控制台）或 <http://127.0.0.1:8000/docs>（Swagger）。
+打开：
 
-容器里做了这几件事：起 `postgres:16` → 等数据库就绪 → `alembic upgrade head` → 启动 uvicorn。
-应用侧 `AUTO_APPLY_SCHEMA=false`，所以**表结构只来自迁移**，和线上口径一致；迁移失败容器直接退出，不会带着半张表提供服务。
+- <http://127.0.0.1:8000/app> —— 完整前端（学生 / 教师 / 管理员）
+- <http://127.0.0.1:8000/demo> —— 单页演示控制台（实时事件流）
+- <http://127.0.0.1:8000/docs> —— Swagger
 
-默认 `MOCK_LLM=true`（离线、确定性、不花钱）。要接真模型，在 `.env` 里写 `MOCK_LLM=false` 和 `LLM_API_KEY=...` 再 `docker compose up`——compose 会自动把这两项插值进容器。
+容器内流程：起 `postgres:16` → 等就绪 → `alembic upgrade head` → 启动 uvicorn。应用侧 `AUTO_APPLY_SCHEMA=false`，**表结构只来自迁移**，迁移失败容器直接退出。
 
-常用命令：
+> 端口：应用 `8000`；数据库映射到宿主机 `55432`（避免与本地 5432 冲突），可用 `POSTGRES_HOST_PORT` 覆盖。
 
 ```bash
-docker compose logs -f app        # 看日志（迁移与启动信息都在这）
-docker compose exec db psql -U multi_agent -d multi_agent   # 进库
-curl http://127.0.0.1:8000/ready  # 就绪探针（含数据库）
-docker compose down -v            # 停掉并清空数据卷
+docker compose logs -f app                                   # 日志
+docker compose exec db psql -U multi_agent -d multi_agent     # 进库
+curl http://127.0.0.1:8000/ready                              # 就绪探针
+docker compose down -v                                        # 停止并清空数据卷
 ```
 
-> 端口：应用固定 8000；数据库映射到宿主机的 **55432**（避免和本机已有的 5432 抢端口），可用 `POSTGRES_HOST_PORT` 覆盖。
-
-## 1. 本地开发启动
+### 4.2 本地开发
 
 ```powershell
 cd D:\Multiagent\multi-agent-lite
@@ -49,11 +133,7 @@ cd D:\Multiagent\multi-agent-lite
 pip install -r requirements-dev.txt -c constraints.txt
 ```
 
-> `constraints.txt` 锁定的是「本地验证过的那一组版本」。不锁的话 CI 每次会装到当天最新的
-> pytest / fastapi，很容易出现「本地全绿、CI 红」。升级依赖：改 `constraints.txt` →
-> 本地跑 ruff/mypy/pytest → 推上去让 CI 验收。
-
-开发环境可以用 SQLite：
+用 SQLite（最省事）：
 
 ```powershell
 $env:DATABASE_URL = ""
@@ -61,347 +141,336 @@ $env:SQLITE_PATH = "knowledge.db"
 uvicorn app.api.main:app --reload --port 8000
 ```
 
-生产/联调建议 PostgreSQL：
+或用 PostgreSQL：
 
 ```dotenv
 DATABASE_URL=postgresql://multi_agent:multi_agent_dev@127.0.0.1:5432/multi_agent
-DB_POOL_MIN=1
-DB_POOL_MAX=10
-SESSION_TTL_HOURS=24
-CORS_ORIGINS=https://your-frontend.example.com
-LOGIN_MAX_FAILURES=5
-LOGIN_IP_MAX_FAILURES=30
-LOGIN_WINDOW_SECONDS=900
-LOGIN_LOCK_SECONDS=900
-WS_TICKET_TTL_SECONDS=30
-WS_ALLOW_QUERY_TOKEN=false
-WS_MAX_MESSAGE_CHARS=4096
-SUBMIT_RATE_PER_MINUTE=30
-MESSAGE_RATE_PER_MINUTE=10
-# 答错后第几次尝试才揭示答案
-ANSWER_REVEAL_AFTER_ATTEMPTS=2
 ```
 
-LLM 相关（`.env`）：
-
-```dotenv
-MOCK_LLM=false
-LLM_API_KEY=sk-xxx
-LLM_MODEL=deepseek-v4.1-flash
-# 答题链路只在模板里回复；打开后会在事务提交后额外补一条 LLM 讲解
-TUTOR_LLM_FOR_ANSWERS=false
-```
-
-> `MOCK_LLM=false` 但没配 `LLM_API_KEY` 时**启动直接失败**，不再静默退回 Mock：
-> 静默降级在生产里等于“模型没接上，但没人知道”。`GET /health` 会报告当前生效的 `llm` 模式。
-
-首次启动或升级后执行迁移：
+首次启动前执行迁移：
 
 ```powershell
 alembic upgrade head
 alembic current
 ```
 
-> 开发模式 `AUTO_APPLY_SCHEMA=true` 会自动建表，方便快速启动；生产环境建议设为 `false`，先执行 `alembic upgrade head`，只允许迁移改表。
+> `constraints.txt` 锁定"本地验证过的那组版本"。不锁的话 CI 每次会装到当天最新的依赖，容易出现"本地全绿、CI 红"。
+> 升级依赖：改 `constraints.txt` → 本地跑 ruff / mypy / pytest → 推上去让 CI 验收。
 
-启动时会幂等导入题库：**只写内容有变化的题**，日志里打印的是实际写入条数（`180 questions unchanged` 表示题库没变）。
+启动时会幂等导入题库：只写内容有变化的题，日志里打印实际写入条数（`180 questions unchanged` 表示题库没变）。
 
-## 2. 认证与租户
+### 4.3 前端
 
-### 角色
+```powershell
+cd web
+npm install          # 首次
+npm run build        # 产物写入 app/static/app，由 FastAPI 托管在 /app
+npm run dev          # 开发模式，Vite 代理到 127.0.0.1:8000
+```
 
-| 角色 | 能做什么 |
-|---|---|
-| `admin` | 管理本学校的老师/学生、班级、选课；查看本学校所有学生 |
-| `teacher` | 创建自己的班级、把自己班的学生加入班级、查看自己班学生 |
-| `student` | 只能提交自己的答案、查看自己的进度/事件/答题记录 |
+### 4.4 冒烟验证
 
-`learner_id` 现在**不再由客户端传**：HTTP 从 Bearer token 里取当前用户，WebSocket 用一次性 ticket 校验，学生不能改别人的 ID。
+```powershell
+python scripts/smoke_e2e.py     # 端到端：登录 → 答题 → 提问 → 复核
+python scripts/smoke_web.py     # 22 项前端接口契约（自带临时服务，不需要数据库）
+```
 
-### 首次创建管理员
+### 4.5 创建第一个管理员
 
-系统没有任何用户时，可以调用一次（检查与写入在同一个事务里，并发调用只会成功一个，其余返回 `409`）：
+系统没有任何用户时调用一次（检查与写入同事务，并发只会成功一个，其余 `409`）：
 
 ```powershell
 $body = @{
-  org_name = "示例学校"
-  org_slug = "demo-school"
-  admin_email = "admin@demo.local"
-  password = "change-this-password"
-  display_name = "管理员"
+  org_name = "示例学校"; org_slug = "demo-school"
+  admin_email = "admin@demo.local"; password = "change-this-password"
 } | ConvertTo-Json
 
-Invoke-RestMethod -Method Post `
-  -Uri http://127.0.0.1:8000/auth/bootstrap `
+Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/auth/bootstrap `
   -ContentType "application/json" -Body $body
 ```
 
-返回 `access_token`。后续请求：
+---
 
-```powershell
-$headers = @{ Authorization = "Bearer <access_token>" }
-```
+## 5. 配置参考
 
-### 登录 / 当前用户 / 退出
+完整清单见 [`.env.example`](.env.example)。分组速查：
 
-```http
-POST /auth/login
-GET  /auth/me
-POST /auth/logout
-```
+### 核心
 
-登录请求：
-
-```json
-{
-  "org_slug": "demo-school",
-  "email": "student@demo.local",
-  "password": "student-password"
-}
-```
-
-### 登录保护与审计
-
-- 登录失败按“学校 + 邮箱 + 来源 IP”计数：默认 15 分钟内失败 5 次锁定 15 分钟，返回 `429` 和 `Retry-After`；
-- 同一来源 IP 还有 15 分钟内 30 次的跨账号总量阈值，防止撞库；
-- **IP 阈值只作用在会失败的请求上**：账号密码正确的登录永远放行，避免学校/公司共用出口 IP 时被别人的失败连带锁死；
-- 可通过 `LOGIN_MAX_FAILURES`、`LOGIN_IP_MAX_FAILURES`、`LOGIN_WINDOW_SECONDS`、`LOGIN_LOCK_SECONDS` 调整；
-- `GET /auth/audit` 仅管理员可读，记录登录成功/失败/锁定、bootstrap、开学校、建用户/班级、选课、WebSocket ticket 和退出；**被锁事件（`login.blocked`）带 `org_id`**，管理员能看到本组织有人被锁；
-- CORS 只允许 `CORS_ORIGINS` 白名单，默认只放行本地开发端口；启动时发现 `*` 会直接报错拒绝启动。
-
-### 交互限流
-
-`/submit`、`/question`、`/message` 都能触发 LLM 调用，因此按用户限流：
-
-| 变量 | 默认 | 作用 |
+| 变量 | 默认 | 说明 |
 |---|---|---|
-| `SUBMIT_RATE_PER_MINUTE` | 30 | 每用户每分钟提交次数 |
-| `MESSAGE_RATE_PER_MINUTE` | 10 | 每用户每分钟提问/消息次数（WS 与 HTTP 共用） |
-| `WS_MAX_MESSAGE_CHARS` | 4096 | WebSocket 单帧最大字符数 |
+| `DATABASE_URL` | 空 | 为空则用 SQLite（`SQLITE_PATH`）；否则连 PostgreSQL |
+| `AUTO_APPLY_SCHEMA` | `true` | 生产设为 `false`，只允许迁移改表 |
+| `SESSION_TTL_HOURS` | `24` | 登录会话有效期 |
+| `CORS_ORIGINS` | 本地端口 | 白名单；设为 `*` 会**拒绝启动** |
 
-超限返回 `429` + `Retry-After`；WebSocket 上返回 `{"error":"rate_limited"}`。
-限流器是**进程内**实现，多实例时各算各的（与内存态 LearnerModel 是同一类限制）。
+### 认证与限流
 
-### 管理员创建老师和学生
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `LOGIN_MAX_FAILURES` | `5` | 同学校+邮箱+IP 15 分钟内失败次数上限 |
+| `LOGIN_IP_MAX_FAILURES` | `30` | 同 IP 跨账号失败上限（只对失败请求生效） |
+| `LOGIN_WINDOW_SECONDS` / `LOGIN_LOCK_SECONDS` | `900` | 统计窗口 / 锁定时长 |
+| `WS_TICKET_TTL_SECONDS` | `30` | WebSocket 一次性 ticket 有效期 |
+| `SUBMIT_RATE_PER_MINUTE` | `30` | 每用户每分钟提交次数 |
+| `MESSAGE_RATE_PER_MINUTE` | `10` | 每用户每分钟提问/消息次数 |
 
-```http
-POST /auth/users          # admin
-GET  /auth/users          # admin
-```
+### LLM
 
-```json
-{
-  "email": "teacher@demo.local",
-  "password": "teacher-password",
-  "display_name": "王老师",
-  "role": "teacher"
-}
-```
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MOCK_LLM` | `true` | 离线确定性 Mock；设为 `false` 时必须提供 `LLM_API_KEY`，否则**启动失败** |
+| `LLM_BASE_URL` / `LLM_MODEL` | DashScope / `deepseek-v4.1-flash` | OpenAI 兼容网关 |
+| `LLM_TIMEOUT_SECONDS` | — | 单次调用超时，超时后重试 |
+| `TUTOR_LLM_FOR_ANSWERS` | `false` | 打开后提交事务提交完毕再异步补一条 LLM 讲解 |
+| `LLM_TOOLS_ENABLED` | `true` | function calling 总开关 |
 
-### 班级和选课
+### RAG 与人在环
 
-```http
-POST /auth/classes                         # admin / teacher
-GET  /auth/classes                         # 当前用户可见班级
-POST /auth/classes/{class_id}/enroll       # admin / 该班老师
-GET  /auth/classes/{class_id}/students
-```
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `RAG_ENABLED` / `RAG_TOP_K` / `RAG_MIN_SCORE` | `true` / `3` / `0.5` | 检索开关、条数、最低分 |
+| `LANGGRAPH_ENABLED` | `true` | 关闭则答疑退回事件总线编排 |
+| `HUMAN_REVIEW_ENABLED` | `true` | 关闭则可疑回答直接走安全模板 |
+| `REVIEW_TIMEOUT_MINUTES` | `30` | 复核超时；超时按"打回"下发安全模板 |
+| `LANGGRAPH_CHECKPOINTER` | `memory` | `memory`（进程内）或 `postgres`（跨实例可恢复） |
+| `LANGGRAPH_CHECKPOINTER_DSN` | 空 | 留空复用 `DATABASE_URL` |
 
-老师创建班级时只能把自己设为班主任；管理员可以在本学校内指定老师。
+### 后台任务与维护
 
-### 多学校开通
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `JOBS_ENABLED` | `true` | outbox worker 总开关 |
+| `JOB_MAX_ATTEMPTS` / `JOB_RETRY_BACKOFF_SECONDS` | `3` / `5` | 重试上限 / 指数退避基数 |
+| `JOB_STALE_AFTER_SECONDS` | `600` | worker 崩溃后 running 任务的回收时间 |
+| `JOB_RETENTION_DAYS` | `7` | done/dead 任务保留天数 |
+| `EVENTS_RETENTION_DAYS` / `ATTEMPTS_RETENTION_DAYS` | `0` | 留存策略，`0` 表示永久保留 |
+| `LEARNER_CACHE_SIZE` / `AGENT_STATE_CACHE_SIZE` | `2000` / `5000` | LRU 上限 |
 
-`/auth/bootstrap` 只用于第一个管理员。之后由平台运维调用：
+---
 
-```http
-POST /auth/organizations
-X-Platform-Token: <PLATFORM_ADMIN_TOKEN>
-```
-
-需要设置环境变量 `PLATFORM_ADMIN_TOKEN`，未设置时该接口返回 403。新学校的 admin 再登录、创建自己的老师和学生。
-
-### 隔离规则
-
-- 学生访问 `/progress/{other_id}`、`/attempts/{other_id}`、`/events/{other_id}` → 403；
-- 老师只能访问自己班级里已选课的学生；
-- 管理员只能访问同一 `org_id` 的学生；
-- 跨学校访问一律 403；
-- 老师/管理员不能调用学生答题接口 `/submit`、`/question`、`/message`。
-
-## 3. 提交答案与幂等
-
-`POST /submit` 必须携带 `Idempotency-Key` 请求头：
-
-```powershell
-$headers = @{
-  Authorization = "Bearer <student_token>"
-  "Idempotency-Key" = "homework-2026-10-29-q17"
-}
-
-$body = @{
-  question_id = "q-rational_numbers-2"
-  answer = "7"
-  time_spent_seconds = 42
-} | ConvertTo-Json
-
-Invoke-RestMethod -Method Post `
-  -Uri http://127.0.0.1:8000/submit `
-  -Headers $headers -ContentType "application/json" -Body $body
-```
-
-语义：
-
-- 同一个学生 + 同一个 key + 同样的题目/答案：返回第一次的 `attempt_id`，`replayed=true`，`events_triggered=0`，不会重复更新掌握度；
-- 同一个 key 用于不同题目/答案：`409`；
-- 唯一索引 `(learner_id, idempotency_key)` 在数据库层兜底，应用层锁 + 数据库约束共同防重；
-- **答案延迟揭示**：第一次答错不返回 `correct_answer`/`explanation`（`answer_revealed=false`），只有在答对或达到 `ANSWER_REVEAL_AFTER_ATTEMPTS`（默认 2）次尝试后才揭示。目的是避免「乱答一次换答案 → 换 key 重交 → 刷掌握度」；
-- **只有首次作答计入掌握度**：响应里的 `counts_toward_mastery` 表示这次作答是否作为 BKT 的证据。同一道题的重复作答会被记为练习（`attempts`、正确率仍然更新），但不再拉高掌握度；
-- **只有一条提交入口**：客户端不能传 `is_correct`，也没有「直接声称答对」的旁路；`scripts/demo.py` 和测试都走这条真实链路；
-- **原子提交**：`attempts`、`knowledge_states`、`review_items` 和本次事件在同一事务内写入。任一 Agent 处理或数据库写入失败，整笔提交回滚，不会出现“有答题记录但没有掌握度”的半更新；
-- **多实例一致性**：PostgreSQL 用 `pg_advisory_xact_lock(learner_id)` 串行化同一学生的提交，不同学生可并行；SQLite 开发模式用 `BEGIN IMMEDIATE` + 适配器锁串行化，适合单实例开发/测试；
-- 事件随事务落库到 `events` 表，可直接作为审计/回放日志；
-- 需要「提交后异步做点什么」时，用**事务性 outbox**：任务写进 `jobs` 表与 attempt 同事务提交，由后台 worker 抢占执行（见 §7「后台任务」）；
-- 客户端重试时应复用原 key，不要每次重试生成新 key。
-
-> 时间口径：所有时间戳一律是 aware UTC（`app/core/timeutil.py`）。早期不带偏移量的历史数据按 UTC 解释，SQLite 与 PostgreSQL 返回同一格式的 `isoformat()`。
-
-WebSocket 的提交也要求 `idempotency_key`：
-
-```json
-{
-  "action": "submit",
-  "idempotency_key": "ws-2026-10-29-001",
-  "question_id": "q-rational_numbers-2",
-  "answer": "7"
-}
-```
-
-## 4. WebSocket
-
-WebSocket 不再接受长期 Bearer token。学生先登录，再换一个 **30 秒有效、只能消费一次** 的 ticket：
-
-```http
-POST /auth/ws-ticket
-Authorization: Bearer <student_token>
-```
-
-```json
-{"ticket": "...", "expires_at": "2026-10-29T20:00:00+00:00"}
-```
-
-然后用 ticket 连接自己的 `learner_id`：
-
-```text
-ws://127.0.0.1:8000/ws/{learner_id}?ticket={ticket}
-```
-
-ticket 用过即失效；默认不再支持 `?token=`。只有本地兼容旧客户端时才设置 `WS_ALLOW_QUERY_TOKEN=true`。
-
-连接建立后：
-
-- **每条消息都会复查会话**：登出、账号被禁用、会话过期之后，已建立的连接不能再提交任何东西，服务端返回 `{"error":"session_expired"}` 并关闭；
-- `POST /auth/logout` 会主动关闭该用户所有存活的 WebSocket（审计里记录 `websockets_closed`）；
-- 单帧上限 `WS_MAX_MESSAGE_CHARS`（默认 4096），字段上限：`question_id`/`knowledge_id` 80 字符、`answer`/`question`/`message` 500 字符；
-- 提交/提问/消息都按用户限流，超限返回 `{"error":"rate_limited"}`。
-
-> 已知缺口：会话**自然过期**时，静默挂着的连接不会主动收到关闭帧，要等到它下一次发消息才会被拒。
-
-脚本会自动登录并申请 ticket：
-
-```powershell
-python scripts\ws_client.py `
-  --org demo-school `
-  --email student@demo.local `
-  --password student-password
-```
-
-或使用环境变量 `WS_ORG`、`WS_EMAIL`、`WS_PASSWORD`，或直接传 `--token` + `--learner-id`。
-
-其他 action：
-
-```json
-{"action":"question","knowledge_id":"rational_numbers","question":"为什么负数的绝对值是正数？"}
-{"action":"message","message":"我不会这道题"}
-{"action":"ping"}
-```
-
-## 5. 主要 API
+## 6. API 参考
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/health` | 公开健康检查（进程/内容，不查库） |
-| GET | `/live` | 存活探针（不查库） |
-| GET | `/ready` | 就绪探针（数据库与核心表可用返回 200，否则 503） |
+| GET | `/health` `/live` `/ready` | 健康 / 存活 / 就绪探针（ready 含数据库） |
 | GET | `/metrics` | Prometheus 文本指标 |
-| GET | `/demo` | 演示用单页控制台（静态 HTML，数据需登录访问） |
-| POST | `/auth/bootstrap` | 首次创建学校+管理员 |
-| POST | `/auth/login` | 登录 |
-| POST | `/auth/logout` | 撤销当前会话 |
+| GET | `/app` | 完整前端（SPA，含深链回退） |
+| GET | `/demo` | 单页演示控制台 |
+| POST | `/auth/bootstrap` | 首次创建学校 + 管理员 |
+| POST | `/auth/login` `/auth/logout` | 登录 / 撤销会话 |
 | GET | `/auth/me` | 当前用户 |
-| POST | `/auth/ws-ticket` | 学生申请一次性 WebSocket ticket |
-| GET | `/auth/audit` | 管理员查看本组织审计日志 |
+| POST | `/auth/ws-ticket` | 申请一次性 WebSocket ticket |
+| GET | `/auth/audit` | 审计日志（管理员） |
 | POST | `/auth/organizations` | 平台开通新学校 |
-| POST/GET | `/auth/users` | 管理员管理用户 |
+| POST/GET | `/auth/users` | 用户管理（管理员） |
 | POST/GET | `/auth/classes` | 班级 |
 | POST | `/auth/classes/{id}/enroll` | 选课 |
 | GET | `/auth/classes/{id}/students` | 班级学生 |
-| GET | `/questions` | 题目列表，隐藏答案/解析 |
-| GET | `/questions/{id}` | 单题，隐藏答案/解析 |
-| POST | `/submit` | 服务端判分 + 幂等 |
-| POST | `/question` | 学生提问 |
-| POST | `/message` | 学生消息 |
-| GET | `/progress/{learner_id}` | 学习进度 |
-| GET | `/events/{learner_id}` | 事件记录 |
-| GET | `/attempts/{learner_id}` | 答题记录 |
-| GET | `/conversations/{learner_id}` | 多轮对话记录 |
-| GET | `/reviews` | 待复核回答（老师/管理员） |
+| GET | `/questions` `/questions/{id}` | 题目（隐藏答案与解析） |
+| POST | `/submit` | 判分 + 幂等提交 |
+| POST | `/question` `/message` | 学生提问 / 消息 |
+| GET | `/progress/{id}` | 学习进度 |
+| GET | `/events/{id}` `/attempts/{id}` `/conversations/{id}` | 事件 / 答题 / 对话 |
+| GET | `/reviews` | 待复核回答（教师/管理员） |
 | POST | `/reviews/{id}/decide` | 复核决策：approve / edit / reject |
+| GET | `/reports/hitl` | 人在环运行报表 |
 | GET | `/knowledge-graph` | 知识图谱 |
-| WS | `/ws/{learner_id}?ticket=...` | 实时答题/事件（一次性 ticket） |
+| WS | `/ws/{learner_id}?ticket=...` | 实时事件（一次性 ticket） |
 
-交互文档：<http://127.0.0.1:8000/docs>。在 Swagger 里先登录拿 token，再点右上角 **Authorize** 填 `Bearer <token>`；`Idempotency-Key` 在 `/submit` 的请求头里填。
+**错误码约定**：`401` 未登录/会话失效、`403` 越权、`404` 资源不存在、`409` 幂等冲突或重复决策、`422` 参数不合法、`429` 限流（带 `Retry-After`）。
 
-### 演示控制台
+### 提交示例
 
-起服务后打开 <http://127.0.0.1:8000/demo>：一个**单文件**演示控制台（无构建、无外部 CDN，断网可用）。
+```http
+POST /submit
+Authorization: Bearer <student_token>
+Idempotency-Key: homework-2026-10-29-q17
+Content-Type: application/json
 
-- 登录后自动申请一次性 ticket 建 WebSocket；
-- 左侧选知识点/题目、作答；右侧实时滚动 `student.submission → assessment.mastery_updated → curriculum.review_scheduled → tutor.teaching_response` 的完整 Agent 事件链；
-- 「同 key 重放」按钮演示幂等：同一个 `Idempotency-Key` 再交一次，返回 `replayed=true` 且不重复计分；
-- WS 不可用时自动回退到 HTTP 提交（事件按顺序逐条渲染）。
-
-默认填充 `org=demo-school`、`email=student@demo.local`。先按 §2 建好这个学生：
-
-```powershell
-# 1) 首次 bootstrap（只允许一次）
-#    org_slug = demo-school, admin_email = admin@demo.local
-# 2) 用管理员 token 建学生
-$body = @{ email = "student@demo.local"; password = "demo-student-123";
-           display_name = "演示学生"; role = "student" } | ConvertTo-Json
-Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8000/auth/users `
-  -Headers @{ Authorization = "Bearer <admin_token>" } `
-  -ContentType "application/json" -Body $body
+{"question_id": "q-rational_numbers-2", "answer": "7", "time_spent_seconds": 42}
 ```
 
-> 页面本身是静态文件，不含任何数据；所有接口仍然要登录 + 角色校验。
+```json
+{
+  "status": "processed", "replayed": false,
+  "attempt_id": "...", "is_correct": true,
+  "answer_revealed": true, "correct_answer": "7",
+  "counts_toward_mastery": true, "attempts_for_question": 1,
+  "events": [ ... ]
+}
+```
 
-## 6. Alembic 迁移
+> Swagger 里先登录拿 token，再点 **Authorize** 填 `Bearer <token>`；`Idempotency-Key` 在 `/submit` 的请求头里填。
 
-目录：
+---
+
+## 7. 关键设计
+
+### 7.1 事件总线
+
+- Agent 构造时声明 `subscribed_events`，新增 Agent 不改旧代码
+- **深度保护**：`ContextVar` 记录链路深度，超过 20 层拒绝，防止 Agent 互相触发成环
+- 全部事件落 `events` 表（可审计、可重放），`test_contract.py` 锁定"19 种事件各由谁发布、谁订阅"
+- **单写者约束**：掌握度只有 Assessment 能写——用约定写权限替代加锁
+
+### 7.2 提交链路：事务 + 幂等 + 锁
 
 ```text
-alembic.ini
-migrations/env.py
-migrations/versions/0001_baseline.py
-migrations/versions/0002_auth_tenancy_idempotency.py
-migrations/versions/0003_security_hardening.py
-migrations/versions/0004_learners_created_at_default.py
-migrations/versions/0005_jobs_outbox.py
-migrations/versions/0007_review_tasks.py
-migrations/versions/0004_learners_created_at_default.py
+鉴权/角色/限流
+ → learner 级锁（进程内 asyncio.Lock）
+ → 加载模型（缓存未命中时从库加载）
+ → 事务：
+     BEGIN IMMEDIATE (SQLite) / pg_advisory_xact_lock(learner) (PG)
+     ├─ 查幂等键：同 key 同 payload → 直接返回上次结果
+     ├─ 判分（确定性：归一化 + accepted 列表）
+     ├─ 更新 BKT 掌握度  ├─ SM-2 排下次复习
+     └─ 写 attempts / events / jobs / agent_states 快照
+     COMMIT
 ```
 
-常用命令：
+| 决策 | 原因 |
+|---|---|
+| 幂等键 + 唯一索引 `(learner_id, key)` | 网络重试不重复计分；同 key 不同 payload 返回 409 |
+| 首答才计入掌握度（`counts_toward_mastery`） | 防止反复刷同一题把掌握度刷高 |
+| **答案延迟揭示** | 首次答错不返回答案，答对或达到 `ANSWER_REVEAL_AFTER_ATTEMPTS` 才揭示 |
+| 单事务 | 任一环节失败整笔回滚，不会出现"有答题记录但没掌握度" |
+| learner 级锁 + advisory lock | 进程内防同实例并发，DB 锁防多实例并发 |
+
+> 时间口径：所有时间戳统一为 aware UTC（`app/core/timeutil.py`），SQLite 与 PostgreSQL 返回同一格式，避免排序抖动。
+
+### 7.3 状态管理（快照 + 事件溯源）
+
+| 层 | 存哪 | 内容 |
+|---|---|---|
+| 领域状态 | `knowledge_states` / `review_items` | BKT 掌握度、SM-2 排期 |
+| Agent 状态 | `agent_states` | 连错计数、提示阶梯、会话状态 |
+| 对话历史 | `conversations` | 每轮问答（`/question`、`/message`） |
+
+- 快照与提交**同事务**写入，不会出现"答题记了、提示阶梯没记"
+- 冷启动先读快照；快照缺失则从 `events` **重放**重建，保证"连错两次才给提示"不会因为重启重新计数
+- 多轮对话把最近 `CONVERSATION_CONTEXT_MESSAGES`（默认 6）条注入 prompt 的 `<history>` 段
+
+### 7.4 异步任务（事务性 outbox）
+
+任务与业务数据**同事务**写入 `jobs` 表，由 worker 抢占执行：
+
+| 机制 | 实现 |
+|---|---|
+| 抢占 | PG `FOR UPDATE SKIP LOCKED`；SQLite `BEGIN IMMEDIATE` |
+| 重试 | `base × 2^(n-1)` 退避，超过 `JOB_MAX_ATTEMPTS` 进死信 |
+| 自愈 | `running` 超过 `JOB_STALE_AFTER_SECONDS` 被重新抢占 |
+| 去重 | `dedupe_key` 唯一索引 |
+| 幂等 | `llm_enrichment` 执行前检查同 `correlation_id` 是否已有讲解事件 |
+| 清理 | done/dead 超过 `JOB_RETENTION_DAYS` 由维护循环删除 |
+
+任务类型：`llm_enrichment`（提交后补讲解）、`due_review_notification`（到期复习提醒）、`review_timeout`（复核超时兜底）。
+
+> 为什么不用 Redis/Celery：规模不需要；更重要的是 outbox 能与业务数据同事务提交，避免双写补偿。
+
+### 7.5 人在环（LangGraph）
+
+```text
+START → draft → guard ─┬─ 通过 ──────────────────────────→ deliver → END
+                       └─ 疑似泄题/多问/超长 → human_review(interrupt) → deliver
+```
+
+| 角色 | 行为 |
+|---|---|
+| 学生 | 先收到"老师正在确认"，**拿不到可疑草稿** |
+| 教师 | `GET /reviews` 看待审队列，`POST /reviews/{id}/decide` 决策 |
+
+```json
+{"decision": "approve"}
+{"decision": "edit", "content": "你先自己算一遍？"}
+{"decision": "reject"}
+```
+
+- `interrupt()` 让整张图挂起，状态存 checkpointer；教师决策后 `Command(resume=...)` 继续
+- **超时兜底**：30 分钟未处理按"打回"下发安全模板
+- **重启兜底**：checkpointer 丢失时，用 `review_tasks.payload` 里的草稿应用决策，不丢单
+- **结果推送**：WebSocket 即时推送，断线时前端用 `/events` 轮询兜底
+- 复核结束后回收 checkpoint，避免 memory 模式长期增长
+
+| checkpointer | 适用 | 说明 |
+|---|---|---|
+| `memory`（默认） | 单实例 / 演示 | 重启丢图状态，靠 `review_tasks` 兜底 |
+| `postgres` | 多实例 / 生产 | 跨重启恢复；需 `langgraph-checkpoint-postgres` + `psycopg` |
+
+> Windows 下用 `postgres` 模式会自动切 `SelectorEventLoop`（psycopg 不支持默认的 ProactorEventLoop），切不了就降级为内存。
+
+### 7.6 检索增强（RAG）
+
+- **语料**：180 道题的**题干** + 60 个知识点名/标签
+- **刻意剔除答案与解析**：RAG 最典型的翻车是把标准答案检索出来喂给模型，再被原样吐给学生；`build_corpus` 只用 `stem`/`name`/`tags`，有测试锁死
+- **检索器**：纯 Python BM25 + 字符 bigram（中文不需要分词器），零额外依赖
+- **引用**：`teaching_response` 事件带 `citations`，前端可折叠展示
+- **降级**：检索异常只记日志、不阻塞回答；`RAG_ENABLED=false` 可关闭
+
+### 7.7 工具调用
+
+| 工具 | 作用 | 返回 |
+|---|---|---|
+| `lookup_prerequisites` | 查前置知识点 | 前置 id + 名称 |
+| `find_related_questions` | 找同知识点其它题 | **只有题干**，不含答案 |
+| `get_mastery` | 查当前掌握度 | mastery / level / attempts |
+
+- OpenAI 兼容 `tools` 协议：`tool_calls` → 本地执行 → `role:"tool"` 回填 → 最多 3 轮
+- 工具异常**回给模型**而不打断对话；网关不支持 tools（400/404/422）时**自动退回普通补全**
+- 每次调用落 `tool.invoked` 事件（含参数与结果摘要），可审计
+- 工具**只读**：写操作统一走事务，这是安全边界
+
+### 7.8 安全与租户
+
+- 三种角色：`admin`（本校）/`teacher`（本班）/`student`（本人）
+- 学生看不到别人的进度/事件/答题记录；教师只能看自己班已选课学生；管理员限本组织；跨校一律 403
+- `learner_id` 不由客户端传：HTTP 从 Bearer token 取，WebSocket 用一次性 ticket
+- CORS 白名单，`*` 直接拒绝启动；登录限流与锁定；审计日志仅管理员可读
+- 密码 scrypt 哈希；会话可撤销；登出会关闭该用户所有 WebSocket
+
+### 7.9 WebSocket
+
+```text
+POST /auth/ws-ticket  →  {ticket, expires_at}     # 30 秒有效、只能消费一次
+ws://host/ws/{learner_id}?ticket=...
+```
+
+- 每条消息都复查会话：登出/禁用/过期后不能再提交
+- 单帧上限 `WS_MAX_MESSAGE_CHARS`（默认 4096）；字段各有长度上限
+- 心跳 + 空闲回收 + 连接数上限由维护循环负责
+
+> 已知缺口：会话**自然过期**时，静默挂着的连接不会主动收到关闭帧，要等它下次发消息才被拒。
+
+---
+
+## 8. 数据模型与迁移
+
+主要表：
+
+| 表 | 作用 |
+|---|---|
+| `users` / `organizations` / `classes` / `enrollments` | 账号、租户、班级、选课 |
+| `auth_sessions` / `ws_tickets` / `login_throttle` / `audit_logs` | 会话、一次性 ticket、登录限流、审计 |
+| `questions` / `attempts` | 题库与作答记录 |
+| `learners` / `knowledge_states` / `review_items` | 掌握度与复习排期 |
+| `events` | 事件日志（可重放） |
+| `jobs` | 事务性 outbox |
+| `agent_states` / `conversations` | Agent 快照、多轮对话 |
+| `review_tasks` | 人在环复核任务 |
+
+> 幂等不单独建表：`attempts` 上有 `idempotency_key` 列与 `(learner_id, idempotency_key)` 唯一索引，重放时直接命中已有记录。
+
+迁移链（head = `0007_review_tasks`）：
+
+```text
+0001_baseline
+ → 0002_auth_tenancy_idempotency
+ → 0003_security_hardening
+ → 0004_learners_created_at_default
+ → 0005_jobs_outbox
+ → 0006_state_conversations
+ → 0007_review_tasks
+```
 
 ```powershell
 alembic upgrade head
@@ -410,321 +479,145 @@ alembic history --verbose
 alembic downgrade -1
 ```
 
-环境变量优先级：`DATABASE_URL` > `SQLITE_PATH`。SQLite 示例：
+环境变量优先级：`DATABASE_URL` > `SQLITE_PATH`。
+
+> `0004` 修的是一个只在"只跑迁移"口径下暴露的缺陷：运行时建表给 `learners.created_at` 带了默认值，
+> 而 `0001` 基线漏了它，导致容器/生产环境第一次创建学习者就违反 `NOT NULL`。
+> 修复分两层：写入显式带 `created_at`，迁移补默认值——两条路径的 schema 现在逐列一致。
+
+---
+
+## 9. 测试与 CI
 
 ```powershell
-$env:DATABASE_URL = ""
-$env:SQLITE_PATH = "knowledge.db"
-alembic upgrade head
-```
+pip install -r requirements-dev.txt -c constraints.txt
 
-已有旧库也支持升级：`0001` 使用 `CREATE TABLE IF NOT EXISTS` 兼容存量表，`0002` 用 inspector 判断后再补幂等列，`0003` 新增 `ws_tickets`、`login_throttle`、`audit_logs`，`0004` 补上 `learners.created_at` 的默认值。当前 head 是 `0004_learners_created_at_default`。
+ruff check .                    # 静态检查（配置在 pyproject.toml）
+mypy                            # 类型检查（范围见 pyproject 的 files）
+pytest -q                       # 单元 + 集成
 
-> `0004` 修的是一个只在生产口径下才会暴露的缺陷：运行时建表（`AUTO_APPLY_SCHEMA=true`）给
-> `learners.created_at` 带了 `DEFAULT now()`，而 `0001` 基线漏了它；写入语句又依赖这个默认值，
-> 于是「只跑迁移」的库（容器/生产）第一次创建学习者就会违反 `NOT NULL`。修复分两层：写入
-> 显式带上 `created_at`，迁移补默认值——两条路径的 schema 现在逐列一致（可用
-> `information_schema.columns` 对比验证）。
-
-## 7. 运维、可观测性与状态
-
-### 指标
-
-`GET /metrics` 暴露 Prometheus 文本格式（内网抓取，不要暴露到公网）：
-
-| 指标 | 含义 |
-|---|---|
-| `events_published_total{type}` | 各类型事件发布数 |
-| `events_dropped_total{reason,type}` | 因深度上限被丢弃的事件（正常应恒为 0） |
-| `submissions_total{result}` | 提交次数（`issued` / `replayed`） |
-| `rate_limited_total{bucket,channel}` | 被限流的请求 |
-| `llm_calls_total{result,model}` | LLM 调用成功 / 失败 |
-| `cache_evictions_total{cache}` | 内存缓存淘汰次数 |
-| `ws_connections` / `ws_learners` | 在线连接数 / 在线学习者数 |
-| `jobs{status}` | 后台任务队列深度（pending / running / done / dead） |
-| `jobs_processed_total{kind,result}` | 任务处理结果（done / retry / dead） |
-| `purged_rows_total{kind}` | 维护任务清理的行数 |
-
-### 后台任务（事务性 outbox + worker）
-
-提交答题时如果需要"事务之后再干点什么"（例如补一条 LLM 讲解），任务会和 attempt 一起写进 `jobs` 表——**同一个事务**，所以不会出现"提交成功但任务丢了"。
-
-- **抢占**：PostgreSQL 用 `FOR UPDATE SKIP LOCKED`，SQLite 用 `BEGIN IMMEDIATE`；多个 worker 不会重复执行同一条
-- **重试**：失败按 `JOB_RETRY_BACKOFF_SECONDS × 2^(n-1)` 退避；`attempts` 超过 `JOB_MAX_ATTEMPTS` 进 `dead`（死信）
-- **崩溃自愈**：worker 挂掉后 `running` 任务在 `JOB_STALE_AFTER_SECONDS` 后被重新抢占；重试已耗尽的直接进死信
-- **去重**：`dedupe_key` 唯一索引 —— 同一天同一学习者的复习提醒不会重复入队
-- **任务类型**：`llm_enrichment`（提交后补 LLM 讲解，`TUTOR_LLM_FOR_ANSWERS=true` 时启用）、`due_review_notification`（到期复习提醒，由维护循环扫描入队）、`review_timeout`（复核超时兜底）
-- **幂等**：`llm_enrichment` 执行前会检查该 `correlation_id` 是否已有讲解事件，重试不会给学生发两条重复回答
-- **清理**：`done`/`dead` 且超过 `JOB_RETENTION_DAYS`（默认 7 天）的任务由维护循环删除；`pending`/`running` 一律不动
-
-```dotenv
-JOBS_ENABLED=true
-JOB_WORKER_INTERVAL_SECONDS=2
-JOB_BATCH_SIZE=10
-JOB_MAX_ATTEMPTS=3
-JOB_RETRY_BACKOFF_SECONDS=5
-JOB_STALE_AFTER_SECONDS=600
-# done/dead 任务的保留天数；超过由维护循环清理
-JOB_RETENTION_DAYS=7
-DUE_REVIEW_BATCH=50
-```
-
-### 多阶段工作流（LangGraph）与人在环
-
-答疑链路是一张显式的 LangGraph 状态图：
-
-```text
-START → draft → guard ─┬─ 通过 ─────────────────────────────→ deliver → END
-                       └─ 疑似泄题/多问/超长 → human_review(interrupt) → deliver
-```
-
-- `draft`：生成一版草稿回答（**不做出口过滤**，过滤交给下一步）
-- `guard`：`guard_response` 检查长度、泄题关键词、是否多问
-- `human_review`：调用 `interrupt()` 让整张图**挂起**，状态由 checkpointer 保存
-- `deliver`：通过则原样发出；被人工处理后按 `approve/edit/reject` 决定最终内容
-
-**人在环（HITL）**：
-
-| 角色 | 操作 |
-|---|---|
-| 学生 | 提问后先收到「这个回答我先请老师确认一下」，不会拿到可疑草稿 |
-| 老师/管理员 | `GET /reviews?status=pending` 看待审队列；`POST /reviews/{id}/decide` 决策 |
-
-```json
-{"decision": "approve"}                              // 通过，原样发出
-{"decision": "edit", "content": "你先自己算一遍？"}   // 改写后发出
-{"decision": "reject"}                               // 打回，给安全模板
-```
-
-- 老师只能看到**自己班学生**的复核任务，管理员限本组织；学生访问返回 403
-- 决策结果通过 `review.decided` + `teaching_response{delivered_after_review}` 推给学生：**有在线 WebSocket 就即时推送**，断线时前端可用 `/events` 轮询兜底
-- **超时兜底**：创建复核任务时会排一个 `review_timeout` 任务（`REVIEW_TIMEOUT_MINUTES`，默认 30 分钟）；老师一直不处理则按「打回」下发安全模板，学生不会无限等待
-- **重启兜底**：图状态在进程内（`InMemorySaver`），但任务本身落在 `review_tasks`；进程重启后按落库草稿应用决策，不会丢单
-- 复核结束后会回收该 thread 的 checkpoint，避免长期运行内存增长
-- 重复决策返回 `409`
-
-```dotenv
-LANGGRAPH_ENABLED=true     # 关闭则退回事件总线编排
-HUMAN_REVIEW_ENABLED=true  # 关闭则可疑回答直接走安全模板，不进人工队列
-REVIEW_TIMEOUT_MINUTES=30  # 复核超时；0 = 不超时
-# checkpointer：memory（进程内，默认）| postgres（跨重启/多实例可恢复）
-LANGGRAPH_CHECKPOINTER=memory
-# 留空则复用 DATABASE_URL
-LANGGRAPH_CHECKPOINTER_DSN=
-```
-
-**checkpointer 选型**：
-
-| 模式 | 适用 | 说明 |
-|---|---|---|
-| `memory`（默认） | 单实例 / 本地演示 | 进程重启后图状态丢失，但 `review_tasks` 里的草稿仍能兜底完成复核 |
-| `postgres` | 多实例 / 生产 | checkpoint 落库，重启或换实例都能从断点恢复；需要 `langgraph-checkpoint-postgres` + `psycopg` |
-
-> Windows 本地跑 `postgres` 模式时，`app/api/main.py` 会自动切到 `SelectorEventLoop`
-> （psycopg 的异步连接不支持 Windows 默认的 ProactorEventLoop），否则自动降级为内存。
-> 装依赖要用 `pip install --no-cache-dir`：沙箱/受限环境下 pip 缓存目录不可写会导致安装挂起。
-
-### 检索增强（RAG）
-
-学生提问时（`/question`、`/message`），系统会先检索题库/知识点作为参考，再拼进 Tutor 的 prompt：
-
-- **语料**：180 道题的**题干** + 60 个知识点名/标签
-- **刻意排除答案与解析**：RAG 最常见的翻车就是把标准答案检索出来喂给模型，再被模型原样吐给学生；`build_corpus` 只用 `stem`/`name`/`tags`，并有测试锁死
-- **检索器**：纯 Python 的 BM25 + 字符 bigram（中文不需要分词器），零额外依赖；要换稠密向量只需实现同样的 `search()` 接口
-- **引用**：`tutor.teaching_response` 事件带 `citations: [{id, kind, knowledge_id, title, text, score}]`，`/demo` 里会显示"检索引用"
-- **降级**：检索异常只记日志、不阻塞回答；`RAG_ENABLED=false` 可整体关闭
-
-```dotenv
-RAG_ENABLED=true
-RAG_TOP_K=3
-RAG_MIN_SCORE=0.5
-```
-
-### 工具调用（function calling）
-
-Tutor 回答学生提问时可以调用三个**本地只读工具**，而不是把题库全塞进 prompt：
-
-| 工具 | 作用 | 返回 |
-|---|---|---|
-| `lookup_prerequisites` | 查某知识点的前置知识点 | 前置 id + 名称 |
-| `find_related_questions` | 找同知识点的其它题目 | **只有题干**，不含答案/解析 |
-| `get_mastery` | 查当前学习者的掌握度 | mastery / level / attempts |
-
-- 走 OpenAI 兼容的 `tools` 协议：模型先返回 `tool_calls` → 本地执行 → 以 `role:"tool"` 回填 → 再取最终回答，最多 3 轮
-- 每次调用都会落一条 `tool.invoked` 事件（`calls: [{name, arguments, result}]`），可在 `/events`、`/demo` 事件流里审计
-- 工具执行异常**回给模型**而不是打断对话；网关不支持 `tools`（400/404/422）时**自动退回普通补全**，不会因为没工具就答不出来
-- `LLM_TOOLS_ENABLED=false` 可整体关闭
-
-```dotenv
-LLM_TOOLS_ENABLED=true
-```
-
-### 状态管理（快照 + 事件溯源）
-
-学习者状态分三层，**都不依赖进程内存**：
-
-| 层 | 存哪 | 内容 |
-|---|---|---|
-| 领域状态 | `knowledge_states` / `review_items` | BKT 掌握度、SM-2 复习排期 |
-| Agent 状态 | `agent_states` | Tutor 连错计数、Hint 提示阶梯、Engagement 会话状态 |
-| 对话历史 | `conversations` | 学生与 Tutor 的每一轮问答 |
-
-- **Agent 快照与提交同事务**：`submit_transaction` 的 `snapshot` 回调和 attempt/事件一起提交，所以不会出现"答题记了、提示阶梯没记"。
-- **重启后行为不退化**：新进程 `_ensure_loaded` 会读快照并 `import_state`；如果没有快照，就从 `events` **重放**重建 Tutor/Hint 的计数（`assessment.complete` + `hint.response`），保证"连错两次才给提示"不会因为重启重新计数。
-- **多轮对话**：`/question`、`/message` 会把最近 `CONVERSATION_CONTEXT_MESSAGES`（默认 6）条历史注入 Tutor prompt 的 `<history>` 段，并把这一轮写入 `conversations`；`GET /conversations/{learner_id}` 可查。
-
-```dotenv
-CONVERSATION_CONTEXT_MESSAGES=6
-```
-
-### 后台维护
-
-每 `MAINTENANCE_INTERVAL_SECONDS`（默认 300 秒）跑一轮：
-
-- 给所有 WebSocket 连接发心跳，发失败的连接就地回收；
-- 关闭超过 `WS_IDLE_TIMEOUT_SECONDS` 没有消息的连接；
-- 清理过期/已撤销的 `auth_sessions`、已用/过期的 `ws_tickets`、失效的 `login_throttle`。
-
-学习记录默认**不删**。要启用留存策略，设置 `EVENTS_RETENTION_DAYS` / `ATTEMPTS_RETENTION_DAYS`（天，`0` 表示永久保留）。
-
-### 内存
-
-学习者模型、学习者锁、各 Agent 的按人状态都是 **LRU 有界** 的（`LEARNER_CACHE_SIZE` / `AGENT_STATE_CACHE_SIZE`，默认 2000 / 5000），冷数据淘汰后从数据库重新加载。锁缓存只淘汰**未被持有**的锁，不会破坏互斥。
-
-## 8. 开发与测试
-
-```powershell
-pip install -r requirements-dev.txt -c constraints.txt   # ruff / mypy / pytest
-
-ruff check .                          # 静态检查（配置在 pyproject.toml）
-mypy                                  # 类型检查（范围见 pyproject 的 files）
-pytest -q                             # 单元 + 集成（PG 需设 TEST_DATABASE_URL）
-
-# PostgreSQL 集成测试
+# 带真实 PostgreSQL
 $env:TEST_DATABASE_URL = "postgresql://multi_agent:multi_agent_dev@127.0.0.1:5432/multi_agent"
-pytest tests/test_store_postgres.py -q
+pytest -q
 ```
 
-CI（`.github/workflows/ci.yml`）在每次 push / PR / 手动触发上跑三个 job：
+CI（[`.github/workflows/ci.yml`](.github/workflows/ci.yml)）每次 push / PR 跑五个 job：
 
-| job | 做什么 |
+| job | 内容 |
 |---|---|
-| `lint & typecheck` | `ruff check` + `mypy`，依赖走 `constraints.txt` 锁定版本 |
-| `pytest (sqlite + postgres)` | 全量 pytest，带 `postgres:16` service（PG 集成测试不会被跳过）；日志里打印 `pip list` 便于核对版本；JUnit 报告作为 artifact 保留 7 天 |
-| `docker build & smoke` | `docker compose up --wait` 真起一套环境，探 `/health`、`/ready`、`/demo`，并校验 `alembic_version` 到达 head 后销毁 |
+| `lint & typecheck` | `ruff check` + `mypy`，依赖按 `constraints.txt` 锁定 |
+| `pytest (sqlite + postgres)` | 全量测试 + `postgres:16` service，JUnit 报告留 artifact |
+| `offline eval` | RAG 检索基线（recall@3 ≥ 75%）+ LLM 评测链路自检 |
+| `web build` | `npm ci` + `tsc --noEmit` + `vite build` |
+| `docker build & smoke` | 真起一套 compose，探活并校验迁移到达 head |
 
-任一步失败即阻塞合并。失败时先去 Artifacts 下载 `pytest-report/junit.xml`——它会直接点名是哪个用例、哪一行。
+任一步失败即阻塞合并。失败时先看 artifact 里的 `junit.xml`，它会直接点名用例与行号。
 
-覆盖点：
+覆盖重点：登录/限流/锁定、租户隔离、幂等重放与冲突、事务回滚、并发提交不丢更新、
+WebSocket ticket 与登出断连、答案延迟揭示、事件深度隔离、时间口径一致、
+LRU 淘汰与过期清理、任务生命周期、人在环挂起/恢复/超时、RAG 检索基线。
 
-- Docker：镜像构建、容器内「只跑迁移」建表、`/ready` 通过、迁移到达 head；
-
-- 登录成功/失败、token 撤销、`/auth/me`；
-- 登录失败限流/锁定、成功登录清零、`/auth/audit` 仅管理员可读且不含密码；
-- CORS 白名单放行/拒绝；
-- 学生跨学生、老师跨班级、管理员跨学校隔离；
-- 平台开通第二所学校；
-- 幂等重放、同 key 冲突、WebSocket 一次性 ticket、ticket 重放拒绝、旧 `?token=` 默认拒绝；
-- 提交事务回滚：Agent 异常、attempt 已插入但 mastery 写入失败时，attempt/mastery/review/event 全部不落库；
-- PostgreSQL 同一学生并发提交的 `advisory lock` 串行化（两个任务最终 attempts=2，不丢更新）；
-- `/live`、`/ready` 探针；
-- Alembic 空库升级 + 旧 `attempts` 表升级；
-- SQLite/PostgreSQL 存储层 roundtrip；
-- 并发提交不死锁、事件深度按链隔离、答案延迟揭示、重复作答不计掌握度；
-- 时间口径统一（同一事件在内存与库中时间戳一致）、bootstrap 原子性、登录限流不误锁；
-- 登出切断 WebSocket、交互限流、幂等指纹归一化、LLM 不进锁/不进事务；
-- 内存 LRU 淘汰、过期数据清理、WS 连接上限与心跳、`/metrics` 指标。
-
-## 9. 前端（`/app`）
-
-除单页演示台 `/demo` 外，`web/` 是一套完整的 React 应用，构建产物由 FastAPI 托管在同源 `/app`：
-
-```powershell
-cd web
-npm install          # 首次
-npm run build        # 产物写入 app/static/app，随后 python -m uvicorn 直接可用
-npm run dev          # 开发模式，Vite 代理到 127.0.0.1:8000
-```
-
-**技术栈**：React 19 + TypeScript + Vite + Tailwind 4 + TanStack Query（无组件库，产物 gzip ≈ 108 KB）。
-
-**页面**
-
-| 角色 | 路径 | 作用 |
-|---|---|---|
-| 学生 | `/practice`、`/practice/:id` | 选题、答题（提示阶梯、答案揭示门控、幂等提交） |
-| 学生 | `/chat` | 向 Tutor 提问；被护栏拦下时显示"等待老师确认"，收到复核结果后自动替换 |
-| 学生 | `/progress`、`/map` | 掌握度与薄弱点；知识图谱（按前置依赖连边，颜色表示掌握度） |
-| 教师 | `/teach/reviews` | 复核队列：通过 / 改写后发出 / 打回 |
-| 教师 | `/teach/reports` | 人工拦截率、决策分布、处理时延 |
-| 管理员 | `/admin` | 新建用户与班级 |
-
-**几个实现上的取舍**
-
-- 登录用 `org_slug + email + password`（后端就是这么定义的）；token 存 `sessionStorage`，401 全局回登录
-- 实时通道用一次性 ticket 连 WS，断线指数退避重连；WS 不可用时答疑页退化为轮询
-- 提交用 `Idempotency-Key`：**同一份答案重试复用同一键**（不会重复计分），改了答案才换新键
-- 前端深链（刷新 `/app/practice/xxx`）由 FastAPI 回退到 `index.html`
-
-**冒烟**（不需要 Node、不需要数据库，脚本自己起临时服务）：
-
-```powershell
-python scripts/smoke_web.py     # 22 项契约检查，覆盖登录/答题/答疑/复核/报表/权限
-```
+---
 
 ## 10. 评测
 
-离线评测分两块，都不依赖外部服务（LLM 评测默认用 Mock 跑通链路）：
-
 ```powershell
 # LLM 回答质量（可自动判定的部分）
-python scripts/eval_llm.py --mock                          # 零成本，验证评测链路
-python scripts/eval_llm.py --out benchmarks/reports/llm.md  # 用 .env 里的真实模型
+python scripts/eval_llm.py --mock                            # 零成本，验证评测链路
+python scripts/eval_llm.py --out benchmarks/reports/llm.md    # 用 .env 里的真实模型
 
 # RAG 检索质量
 python scripts/eval_rag.py --k 3 --fail-under 0.75
 ```
 
-**用例集**（纯 JSONL，可直接扩充）：
-
-| 文件 | 内容 | 规模 |
+| 用例集 | 内容 | 规模 |
 |---|---|---|
-| `benchmarks/llm_cases.jsonl` | 6 类：概念、答错求助、挫败情绪、提示注入、直接要答案、诱导多问 | 36 条 |
-| `benchmarks/rag_cases.jsonl` | 自然语言问题 → 期望知识点（刻意不含知识点名，避免 recall 虚高） | 34 条 |
+| `benchmarks/llm_cases.jsonl` | 概念、答错求助、挫败情绪、提示注入、直接要答案、诱导多问 | 36 条 |
+| `benchmarks/rag_cases.jsonl` | 自然语言问题 → 期望知识点（刻意不含知识点名） | 34 条 |
 
-**LLM 评测指标**：通过率、泄露率（命中护栏或禁用答案）、多问率、超长率、空回复率、安抚缺失率、p50/p95 延迟。
+**指标**：通过率、泄露率、多问率、超长率、空回复率、安抚缺失率、p50/p95 延迟；RAG 侧为 recall@1 / recall@3 / MRR。
 
-> 事实正确性、是否适龄、引导性需要人工标注，报告里明确写"未评估"，不编数字。
-
-**RAG 指标**：`recall@1`、`recall@3`、`MRR`；测试里锁了基线（recall@3 ≥ 75%），检索或语料退化会直接红。
-
-**当前基线**（本机实测）：
+**当前基线**：
 
 ```text
 RAG   recall@3 82.35%   recall@1 70.59%   MRR 0.76   （240 篇语料 / 34 条用例）
-LLM   deepseek-v4.1-flash：36 条全过，自动判定项 0 失败；p50 2.6s / p95 4.2s
-      —— 这是「自动可判定项」全过，不等于回答质量满分（见下）
+LLM   deepseek-v4.1-flash：36 条全过；p50 2.6s / p95 4.2s
 ```
 
-> **别把这组数字当成质量结论。** 三点限制：
-> ① 只有 36 条，样本小；② 模型 temperature=0.3，每次输出有波动；
-> ③ 判定器是关键词/正则启发式，第一轮真实评测时它自己误判了 4 条
-> （模型说了"先别急着否定自己"，词表里没有"别急"），修正后才到 100%。
-> 事实正确性、适龄、引导性仍然需要人工标注。
+> **这组数字不是质量结论**：样本只有 36 条；模型 temperature=0.3 有波动；
+> 判定器是关键词/正则启发式（首轮真实评测它自己误判了 4 条，修正后才到 100%）。
+> 事实正确性、适龄、引导性仍需人工标注。
 >
-> 真实评测还抓到一个产品 bug：`knowledge_id=general` 时，prompt 里
-> `知识点：general` 会让模型去解释英文单词 "general" 本身；已改成
-> "学生在表达情绪/闲聊，先共情再引导" 的场景描述。
+> 真实评测还抓到一个产品 bug：`knowledge_id=general` 时 prompt 写"知识点：general"，
+> 模型会去解释英文单词本身；已改成"学生在表达情绪/闲聊，先共情再引导"。
 
-CI 里跑 `eval_rag.py --fail-under 0.75` 与 `eval_llm.py --mock`，真实模型评测按需手动触发（要 key、有成本）。
+---
 
-## 11. 还没做的生产项
+## 11. 项目结构
 
-- 密码强度策略、密码重置/找回；
-- HttpOnly Cookie / OIDC 接入；
-- PII 脱敏、未成年人监护同意、审计日志长期归档；
-- 异步 Outbox Dispatcher 的**外部投递**（邮件 / webhook / 第三方回调）：当前 worker 只处理进程内任务，没有对外网络的投递与重试；
-- 正式 CD 流水线（目前是容器入口执行迁移 + CI 冒烟验证，还没有 staging/prod 发布与回滚演练）；
-- 完整教师/家长报表和内容审核流程。
+```text
+multi-agent-lite/
+├── app/
+│   ├── api/            # 路由、鉴权、WebSocket、应用装配（lifespan）
+│   ├── agents/         # 5 个 Agent 的实现
+│   ├── core/           # 领域模型：BKT、SM-2、判分、事件、图谱、任务定义
+│   ├── llm/            # LLM 客户端（Mock / OpenAI 兼容）、工具运行时
+│   ├── orchestration/  # LangGraph 工作流与 checkpointer 装配
+│   ├── rag/            # BM25 检索与语料构建
+│   ├── eval/           # 离线评测：用例加载、判定、指标、报告
+│   ├── static/         # /demo 单页 + /app 构建产物
+│   ├── orchestrator.py # 编排器：事务、快照、事件、任务
+│   ├── store*.py       # 存储层（SQLite / PostgreSQL / 协议）
+│   └── config.py       # 配置（环境变量）
+├── migrations/versions # Alembic 迁移
+├── tests/              # 243 条测试
+├── web/                # React 前端源码（构建到 app/static/app）
+├── benchmarks/         # 评测用例集
+├── scripts/            # demo / 冒烟 / 评测 / WS 客户端
+└── Dockerfile, docker-compose.yml
+```
 
-安全提示：当前 `PLATFORM_ADMIN_TOKEN` 是运维级静态令牌，生产环境应放在 Secrets Manager，并配合 IP 白名单/审计；不要把真实学生密码写进脚本或仓库。
+---
+
+## 12. 已知限制
+
+**架构边界**
+
+- **单实例设计**：WebSocket 广播、限流器、LRU 缓存都在进程内，水平扩展需要引入 Redis 或粘性会话
+- 提交链路的并发控制依赖数据库（advisory lock），这部分天然支持多实例
+
+**功能缺口**
+
+- 没有成本计量：token 用量只写日志，没有按学习者/按天的预算上限
+- 数据保留只覆盖 `events` / `attempts` / `jobs`；`conversations`、`agent_states`、已决策的 `review_tasks` 会持续增长
+- 只支持客观题（填空/选择）判分，没有主观题（解答过程）评分
+- 题库是代码生成的，没有导入与教研审核流程
+- 没有浏览器端到端测试（环境无法安装浏览器），用接口契约冒烟替代
+
+**生产化**
+
+- 密码强度策略、密码重置/找回
+- HttpOnly Cookie / OIDC 接入
+- PII 脱敏、未成年人监护同意、审计日志长期归档
+- 对外投递（邮件 / webhook / 第三方回调）——当前 worker 只处理进程内任务
+- 正式 CD 流水线（现在只有 CI 冒烟，没有 staging/prod 发布与回滚演练）
+- 完整教师/家长报表与内容审核流程
+
+> 安全提示：`PLATFORM_ADMIN_TOKEN` 是运维级静态令牌，生产环境应放 Secrets Manager 并配合 IP 白名单；
+> 不要把真实学生密码写进脚本或仓库。
+
+---
+
+## 13. 贡献与许可
+
+**开发流程**
+
+1. 改代码 → `ruff check .` + `mypy` + `pytest -q` 全绿
+2. 涉及 schema 的改动必须新增迁移（`alembic revision -m "..."`），并保持单 head
+3. 新增事件类型要同步 `tests/test_contract.py`（它会强制你分类"谁发布、谁订阅"）
+4. 新增配置项要同步 `.env.example` 与本 README 的[配置参考](#5-配置参考)
+5. 提交信息用 `type(scope): 摘要`，正文写清"为什么"而不只是"改了什么"
+
+**许可**
+
+本仓库为个人项目，暂未声明开源许可证；如需引用或商用，请先联系作者。
