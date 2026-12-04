@@ -7,7 +7,15 @@ httpx>=0.28
 asyncpg>=0.30
 alembic>=1.13
 python-dotenv>=1.0
+# alembic 的 async 引擎（migrations/env.py 用 create_async_engine）需要 greenlet，
+# 它是 SQLAlchemy asyncio 支持的可选依赖，不会自动装上。缺了会在
+# `alembic upgrade head` 时抛 ImportError —— 容器里表现为启动即退出。
+greenlet>=3.0
 # 多阶段工作流 + 人在环（interrupt/checkpointer）
 langgraph>=1.2,<2
 # 可选：把 checkpointer 换成 Postgres（LANGGRAPH_CHECKPOINTER=postgres）
 langgraph-checkpoint-postgres>=3.2,<4
+# 上面这个包只声明 psycopg（纯 Python 实现），运行时还需要系统的 libpq；
+# slim 镜像里没有 libpq，会导致 checkpointer 静默降级成内存。
+# 用 [binary] 额外装上自带 libpq 的 wheel，容器里才真的能连 PG。
+psycopg[binary]>=3.2
