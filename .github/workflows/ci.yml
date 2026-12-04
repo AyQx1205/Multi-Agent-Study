@@ -80,6 +80,11 @@ jobs:
           TEST_DATABASE_URL: postgresql://multi_agent:multi_agent_dev@127.0.0.1:5432/multi_agent
           MOCK_LLM: "true"
         run: python -m pytest -p no:cacheprovider -rf --junitxml=reports/junit.xml
+      - name: Annotate failing tests
+        # 把失败用例写成 annotation：Actions 原始日志要登录才能下载，
+        # 而 annotation 通过公开 API 就能读，定位问题不用翻整段日志。
+        if: failure()
+        run: python scripts/ci_annotate.py junit reports/junit.xml
       - name: Upload test report
         # 失败时必须有东西可查：以前只看到「Process completed with exit code 1」
         if: always()
@@ -148,7 +153,10 @@ jobs:
         run: docker compose config -q
       - name: Build & start the stack
         # --wait 会等 db 与 app 的 healthcheck 都通过（app 的探针打 /ready）
-        run: docker compose up -d --build --wait --wait-timeout 180
+        # tee 一份日志出来：构建或启动失败时，下一步要把它转成 annotation
+        run: |
+          set -o pipefail
+          docker compose up -d --build --wait --wait-timeout 180 2>&1 | tee /tmp/compose.log
       - name: Probe endpoints
         run: |
           set -euo pipefail
@@ -168,6 +176,11 @@ jobs:
       - name: Dump container logs
         if: failure()
         run: docker compose logs --no-color --tail 200
+      - name: Annotate compose failure
+        # 把 compose/构建的错误与容器日志尾部写成 annotation，
+        # 这样即使拿不到完整日志（需要登录），也能直接看到失败原因。
+        if: failure()
+        run: python3 scripts/ci_annotate.py log /tmp/compose.log --tail 8
       - name: Tear down
         if: always()
         run: docker compose down -v --remove-orphans
